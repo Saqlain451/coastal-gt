@@ -1,5 +1,7 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
+import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
   BRIDGE_RANGE,
   CoastalRoad,
@@ -14,10 +16,13 @@ import {
   createChevronTexture,
   createConcreteTextures,
   createContactShadowTexture,
+  createGrassTuftTexture,
   createHillsideTextures,
   createMistTexture,
   createMudTextures,
+  createPineBranchTexture,
   createRockTextures,
+  createShrubTexture,
 } from './textures';
 
 export type LightingPreset = 'storm' | 'sunset' | 'day' | 'night';
@@ -187,6 +192,9 @@ export class CoastalWorld {
     const hillsidePBR = createHillsideTextures(maxAniso);
     const barkPBR = createBarkTextures(maxAniso);
     const mudPBR = createMudTextures(maxAniso);
+    const pineTex = createPineBranchTexture(maxAniso);
+    const shrubTex = createShrubTexture(maxAniso);
+    const grassTex = createGrassTuftTexture(maxAniso);
     const mistTex = createMistTexture();
     const chevronTex = createChevronTexture(maxAniso);
     const contactShadowTex = createContactShadowTexture();
@@ -288,12 +296,13 @@ export class CoastalWorld {
     this.hemiLight = new THREE.HemisphereLight(p.hemiSky, p.hemiGround, p.hemiIntensity);
     scene.add(this.hemiLight);
 
-    // 3. Animated Ocean Water Shader
+    // 3. Realistic Rolling Coastal Ocean / Wave Shader (visible Gerstner-like swells + surf whitecaps!)
     this.waterUniforms = {
       uTime: { value: 0 },
       uSunDir: { value: p.sunDir.clone() },
       uSunColor: { value: p.sunDiskColor.clone() },
       uSkyHorizon: { value: p.skyHorizon.clone() },
+      uSkyMid: { value: p.skyMid.clone() },
       uDeep: { value: p.waterDeep.clone() },
       uShallow: { value: p.waterShallow.clone() },
     };
@@ -303,9 +312,24 @@ export class CoastalWorld {
       vertexShader: /* glsl */ `
         uniform float uTime;
         varying vec3 vWorldPos;
+        varying float vWaveH;
+        varying float vCrest;
         void main() {
           vec4 wp = modelMatrix * vec4(position, 1.0);
-          wp.y += sin(wp.x * 0.035 + uTime * 0.8) * 0.35 + cos(wp.z * 0.028 - uTime * 0.65) * 0.3;
+          vec2 p = wp.xz;
+          // Sharpened trochodial/Gerstner rolling swells heading toward the coastal road
+          float ph1 = dot(p, vec2(0.088, 0.042)) - uTime * 1.85;
+          float ph2 = dot(p, vec2(0.062, -0.058)) - uTime * 1.45;
+          float ph3 = dot(p, vec2(-0.045, 0.115)) - uTime * 2.35;
+          float s1 = sin(ph1);
+          float s2 = sin(ph2);
+          float s3 = sin(ph3);
+          float w = pow(s1 * 0.5 + 0.5, 1.65) * 1.15 - 0.45
+                  + pow(s2 * 0.5 + 0.5, 1.5) * 0.72 - 0.28
+                  + s3 * 0.22;
+          wp.y += w;
+          vWaveH = w;
+          vCrest = clamp((s1 * 0.62 + s2 * 0.42 + s3 * 0.25), -1.0, 1.0);
           vWorldPos = wp.xyz;
           gl_Position = projectionMatrix * viewMatrix * wp;
         }
@@ -315,39 +339,70 @@ export class CoastalWorld {
         uniform vec3 uSunDir;
         uniform vec3 uSunColor;
         uniform vec3 uSkyHorizon;
+        uniform vec3 uSkyMid;
         uniform vec3 uDeep;
         uniform vec3 uShallow;
         varying vec3 vWorldPos;
+        varying float vWaveH;
+        varying float vCrest;
+
+        float oHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float oNoise(vec2 p) {
+          vec2 i = floor(p); vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(oHash(i), oHash(i + vec2(1.0, 0.0)), f.x),
+                     mix(oHash(i + vec2(0.0, 1.0)), oHash(i + vec2(1.0, 1.0)), f.x), f.y);
+        }
+        // Fast rolling Gerstner wave height + organic wind-chop (high visual clarity, fast FPS!)
+        float waveSurface(vec2 p, float t) {
+          float w1 = pow(sin(dot(p, vec2(0.16, 0.075)) - t * 2.15) * 0.5 + 0.5, 1.8) * 0.72;
+          float w2 = pow(sin(dot(p, vec2(0.11, -0.105)) - t * 1.68 + oNoise(p * 0.05) * 1.6) * 0.5 + 0.5, 1.6) * 0.48;
+          float w3 = sin(dot(p, vec2(-0.09, 0.24)) - t * 2.85) * 0.18;
+          float chop = oNoise(p * 0.28 + vec2(-t * 0.55, t * 0.35)) * 0.26;
+          return w1 + w2 + w3 + chop;
+        }
         void main() {
           vec2 p = vWorldPos.xz;
-          float w1 = sin(p.x * 0.14 + uTime * 1.1 + p.y * 0.06);
-          float w2 = cos(p.y * 0.19 - uTime * 0.9 + p.x * 0.04);
-          float w3 = sin((p.x - p.y) * 0.34 + uTime * 1.8);
-          float w4 = cos((p.x + p.y) * 0.62 - uTime * 2.1);
-          vec3 N = normalize(vec3((w1 + w3 * 0.5 + w4 * 0.35) * 0.085, 1.0, (w2 + w3 * 0.45 - w4 * 0.3) * 0.085));
+          float e = 0.55;
+          float hC = waveSurface(p, uTime);
+          float hX = waveSurface(p + vec2(e, 0.0), uTime);
+          float hZ = waveSurface(p + vec2(0.0, e), uTime);
+          vec3 N = normalize(vec3((hC - hX) * 2.35, 1.0, (hC - hZ) * 2.35));
 
           vec3 V = normalize(cameraPosition - vWorldPos);
-          float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
-          vec3 base = mix(uDeep, uShallow, clamp(0.35 + (w1 + w2) * 0.15, 0.0, 1.0));
-          vec3 col = mix(base, uSkyHorizon * 0.82, fresnel * 0.82);
+          float NoV = max(dot(N, V), 0.0);
+          float fresnel = 0.04 + 0.96 * pow(1.0 - NoV, 3.8);
 
-          vec3 H = normalize(normalize(uSunDir) + V);
-          float spec = pow(max(dot(N, H), 0.0), 220.0) * 3.8 + pow(max(dot(N, H), 0.0), 28.0) * 0.25;
+          // Richer trough-to-crest coastal water color (deep slate trough, sunlit turquoise-teal crest!)
+          float crestMix = smoothstep(0.32, 0.96, hC + vCrest * 0.22);
+          vec3 waterBody = mix(uDeep * 0.9, uShallow * 1.25, crestMix);
+          vec3 reflSky = mix(uSkyHorizon * 0.96, uSkyMid * 1.15, clamp(reflect(-V, N).y * 1.5, 0.0, 1.0));
+          vec3 col = mix(waterBody, reflSky, clamp(fresnel * 0.85, 0.0, 0.92));
+
+          // Crisp rolling whitecap surf lines along wave crests!
+          float foamNoise = oNoise(p * 0.42 + vec2(-uTime * 0.45, uTime * 0.25));
+          float ridgeFoam = smoothstep(0.84, 1.18, hC + foamNoise * 0.34);
+          col = mix(col, vec3(0.82, 0.87, 0.92), ridgeFoam * 0.62);
+
+          // Bright glinting sunlight/sky streaks across rolling wave faces
+          vec3 L = normalize(uSunDir);
+          vec3 H = normalize(L + V);
+          float spec = pow(max(dot(N, H), 0.0), 190.0) * 4.0 + pow(max(dot(N, H), 0.0), 28.0) * 0.34;
           col += uSunColor * spec;
 
-          // Subtle coastal distance fog blend
+          // Coastal atmospheric distance fog
           float dist = length(cameraPosition - vWorldPos);
-          float fogFactor = 1.0 - exp(-pow(dist * 0.00058, 2.0));
-          col = mix(col, uSkyHorizon * 0.85, clamp(fogFactor, 0.0, 0.92));
+          float fogFactor = 1.0 - exp(-pow(dist * 0.00062, 2.0));
+          col = mix(col, uSkyHorizon * 0.88, clamp(fogFactor, 0.0, 0.94));
 
           gl_FragColor = vec4(col, 1.0);
         }
       `,
     });
 
-    const ocean = new THREE.Mesh(new THREE.PlaneGeometry(4600, 4600, 96, 96), waterMat);
+    const ocean = new THREE.Mesh(new THREE.PlaneGeometry(3600, 3600, 168, 168), waterMat);
     ocean.rotation.x = -Math.PI / 2;
-    ocean.position.set(340, road.waterLevel, -100);
+    ocean.position.set(220, road.waterLevel, -80);
     this.group.add(ocean);
 
     // 4. Build Highway Asphalt (with wet puddle/ripple GLSL shader!), Guardrails, Tunnel, Bridge & Scenery
@@ -355,7 +410,7 @@ export class CoastalWorld {
     this.buildGuardrailsAndPosts();
     this.buildTunnel(concretePBR, rockPBR);
     this.buildSuspensionBridge(concretePBR);
-    this.buildCoastalTerrainAndProps(rockPBR, hillsidePBR, barkPBR, mudPBR, chevronTex);
+    this.buildCoastalTerrainAndProps(rockPBR, hillsidePBR, barkPBR, mudPBR, pineTex, shrubTex, grassTex, chevronTex);
     this.buildRainAndVolumetricMist(mistTex);
     this.buildTraffic(contactShadowTex);
 
@@ -400,6 +455,7 @@ export class CoastalWorld {
     this.waterUniforms.uSunDir.value.copy(p.sunDir);
     this.waterUniforms.uSunColor.value.copy(p.sunDiskColor);
     this.waterUniforms.uSkyHorizon.value.copy(p.skyHorizon);
+    this.waterUniforms.uSkyMid.value.copy(p.skyMid);
     this.waterUniforms.uDeep.value.copy(p.waterDeep);
     this.waterUniforms.uShallow.value.copy(p.waterShallow);
 
@@ -986,56 +1042,231 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
     void ROAD_FULL_WIDTH;
   }
 
-  private createCraggyRockGeometry(seedOffset = 0, flatTop = false): THREE.BufferGeometry {
-    const geo = new THREE.IcosahedronGeometry(1, 3);
+  private createCraggyRockGeometry(seedOffset = 0, flatTop = false, detail = 3): THREE.BufferGeometry {
+    // mergeVertices welds un-indexed IcosahedronGeometry corners so computeVertexNormals() is TRULY smooth!
+    const geo = mergeVertices(new THREE.IcosahedronGeometry(1, detail), 1e-4);
     const pos = geo.attributes.position;
     for (let i = 0; i < pos.count; i++) {
       let x = pos.getX(i);
       let y = pos.getY(i);
       let z = pos.getZ(i);
-      // Multi-octave angular coastal granite strata & crags (no smooth hemisphere blobs!)
-      const n1 = Math.sin(x * 3.1 + seedOffset) * Math.cos(z * 2.9 - seedOffset * 0.7);
-      const n2 = Math.sin(y * 5.2 + x * 4.4) * 0.5;
-      const n3 = Math.cos(z * 6.8 - y * 4.1 + seedOffset) * 0.25;
-      const disp = 0.78 + Math.abs(n1) * 0.26 + n2 * 0.16 + n3 * 0.12;
+      // Domain-warped organic ridge noise (weathered granite crags, NO low-poly facets or balls!)
+      const qx = x + 0.35 * Math.sin(y * 2.4 + z * 1.9 + seedOffset);
+      const qy = y + 0.35 * Math.cos(z * 2.1 - x * 2.3 + seedOffset * 0.7);
+      const qz = z + 0.35 * Math.sin(x * 2.7 + y * 1.8 - seedOffset * 0.4);
+      const n1 = Math.sin(qx * 2.6 + seedOffset) * Math.cos(qz * 2.4 - seedOffset * 0.7);
+      const n2 = 1.0 - Math.abs(Math.sin(qy * 4.2 + qx * 3.1));
+      const n3 = Math.cos(qz * 5.8 - qy * 3.9 + seedOffset) * 0.5;
+      const disp = 0.74 + Math.abs(n1) * 0.24 + n2 * 0.14 + n3 * 0.08;
       x *= disp;
       z *= disp;
-      y = (y * disp);
-      if (flatTop && y > 0.45) y = 0.45 + (y - 0.45) * 0.35;
+      y *= disp;
+      if (flatTop && y > 0.42) y = 0.42 + (y - 0.42) * 0.32;
       pos.setXYZ(i, x, y, z);
     }
     geo.computeVertexNormals();
     return geo;
   }
 
-  private createFlutedPineTierGeometry(
-    bottomR: number,
-    topR: number,
-    height: number,
-    lobes = 7
-  ): THREE.BufferGeometry {
-    // Organic drooping coastal pine bough tier (NOT a plain sharp cone!)
-    const geo = new THREE.ConeGeometry(bottomR, height, lobes * 3, 3, false);
-    const pos = geo.attributes.position;
+  /** Creates a single organic curved coastal pine trunk with subtle root flare (merged safely). */
+  private createOrganicTrunkGeometry(): THREE.BufferGeometry {
+    const trunk = new THREE.CylinderGeometry(0.11, 0.36, 7.6, 9, 6);
+    const pos = trunk.attributes.position;
     for (let i = 0; i < pos.count; i++) {
       let x = pos.getX(i);
-      let y = pos.getY(i);
+      const y = pos.getY(i);
       let z = pos.getZ(i);
-      const r = Math.hypot(x, z);
-      const ang = Math.atan2(z, x);
-      const heightFrac = (y + height * 0.5) / height; // 0 bottom -> 1 top
-      if (r > 0.01) {
-        const flute = 0.8 + 0.24 * Math.sin(ang * lobes) + 0.08 * Math.cos(ang * (lobes + 2));
-        const droop = Math.sin(heightFrac * Math.PI) * 0.08;
-        const taper = THREE.MathUtils.lerp(1.0, topR / bottomR, heightFrac);
-        x *= flute * taper;
-        z *= flute * taper;
-        y -= (1 - heightFrac) * 0.35 * (0.5 + 0.5 * Math.sin(ang * lobes)) + droop;
-      }
-      pos.setXYZ(i, x, y, z);
+      const t = (y + 3.8) / 7.6; // 0 bottom -> 1 top
+      // Natural gentle wind-swept lean + root buttress flare near base
+      const flare = t < 0.16 ? 1.0 + Math.pow((0.16 - t) / 0.16, 2.0) * 0.55 : 1.0;
+      const leanX = Math.sin(t * 2.4) * 0.24;
+      const leanZ = Math.cos(t * 1.9 + 0.5) * 0.14 - 0.12;
+      x = x * flare + leanX;
+      z = z * flare + leanZ;
+      pos.setXYZ(i, x, y + 3.4, z);
     }
-    geo.computeVertexNormals();
-    return geo;
+    trunk.computeVertexNormals();
+    return trunk;
+  }
+
+  /**
+   * Builds a lush, organic multi-layered coastal pine / cypress crown made of 26 radiating
+   * drooping alpha-cutout branch cards with soft upward-bent botanical normals (zero pyramid look!).
+   */
+  private createOrganicPineCanopyGeometry(): THREE.BufferGeometry {
+    const cards: THREE.BufferGeometry[] = [];
+    const makeCurvedCard = (w: number, h: number, droop: number): THREE.BufferGeometry => {
+      const g = new THREE.PlaneGeometry(w, h, 2, 3);
+      g.translate(0, h * 0.48, 0);
+      const p = g.attributes.position;
+      for (let i = 0; i < p.count; i++) {
+        const vx = p.getX(i);
+        const vy = p.getY(i);
+        // Clamp t >= 0 to prevent Math.pow(negative, 1.8) === NaN!
+        const t = Math.max(0, vy / h);
+        p.setZ(i, -Math.pow(t, 1.8) * droop + Math.abs(vx / (w * 0.5)) * 0.14);
+      }
+      g.computeVertexNormals();
+      return g;
+    };
+
+    const tiers = [
+      { y: 2.3, count: 5, w: 3.35, h: 3.9, tilt: 1.14, droop: 0.55, rOff: 0.22 },
+      { y: 3.95, count: 5, w: 2.9, h: 3.4, tilt: 1.02, droop: 0.46, rOff: 0.18 },
+      { y: 5.45, count: 4, w: 2.4, h: 2.95, tilt: 0.88, droop: 0.35, rOff: 0.12 },
+      { y: 6.75, count: 3, w: 1.88, h: 2.35, tilt: 0.70, droop: 0.24, rOff: 0.08 },
+      { y: 7.75, count: 3, w: 1.45, h: 1.95, tilt: 0.42, droop: 0.15, rOff: 0.02 },
+    ];
+
+    let idx = 0;
+    for (const tier of tiers) {
+      for (let k = 0; k < tier.count; k++) {
+        const yaw = (k / tier.count) * Math.PI * 2 + tier.y * 1.17;
+        const card = makeCurvedCard(tier.w, tier.h, tier.droop);
+        card.rotateX(tier.tilt + (Math.sin(idx * 3.1) * 0.12));
+        card.rotateZ(Math.cos(idx * 2.7) * 0.1);
+        card.rotateY(yaw);
+        card.translate(Math.sin(yaw) * tier.rOff, tier.y + Math.sin(idx * 5.3) * 0.18, Math.cos(yaw) * tier.rOff);
+
+        // Soft botanical normals pointing slightly outward & strongly upward so crown lights evenly!
+        const nAttr = card.attributes.normal;
+        const pAttr = card.attributes.position;
+        const tmp = new THREE.Vector3();
+        for (let i = 0; i < nAttr.count; i++) {
+          tmp.set(pAttr.getX(i), Math.max(0.4, (pAttr.getY(i) - 1.5) * 0.95), pAttr.getZ(i)).normalize();
+          nAttr.setXYZ(i, tmp.x, tmp.y, tmp.z);
+        }
+        cards.push(card);
+        idx++;
+      }
+    }
+
+    return mergeGeometries(cards, false)!;
+  }
+
+  /** Crossed arched alpha-cutout bush cluster (replaces low-poly green plastic blobs). */
+  private createFoliageClusterGeometry(width: number, height: number, planes = 4): THREE.BufferGeometry {
+    const cards: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < planes; i++) {
+      const g = new THREE.PlaneGeometry(width, height, 2, 2);
+      g.translate(0, height * 0.46, 0);
+      const p = g.attributes.position;
+      for (let v = 0; v < p.count; v++) {
+        // Clamp t >= 0 to prevent Math.pow(negative, 1.8) === NaN!
+        const t = Math.max(0, p.getY(v) / height);
+        p.setZ(v, Math.pow(t, 1.8) * width * 0.12);
+      }
+      g.rotateY((i / planes) * Math.PI);
+      const nAttr = g.attributes.normal;
+      const tmp = new THREE.Vector3();
+      for (let v = 0; v < nAttr.count; v++) {
+        tmp.set(p.getX(v) * 0.5, 0.85, p.getZ(v) * 0.5).normalize();
+        nAttr.setXYZ(v, tmp.x, tmp.y, tmp.z);
+      }
+      cards.push(g);
+    }
+    return mergeGeometries(cards, false)!;
+  }
+
+  /** Adds triplanar world-space rock grain, lichen moss top dusting & wet waterline darkening! */
+  private applyTriplanarRockShader(
+    mat: THREE.MeshStandardMaterial,
+    texScale: number,
+    waterLevel: number,
+    mossStrength: number
+  ): void {
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uWetness = this.wetUniforms.uWetness;
+      shader.uniforms.uWaterLevel = { value: waterLevel };
+      shader.uniforms.uTexScale = { value: texScale };
+      shader.uniforms.uMossStrength = { value: mossStrength };
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          '#include <common>\nvarying vec3 vTriPos;\nvarying vec3 vTriNorm;'
+        )
+        .replace(
+          '#include <worldpos_vertex>',
+          `#include <worldpos_vertex>
+#ifdef USE_INSTANCING
+  vec4 twp = modelMatrix * instanceMatrix * vec4(transformed, 1.0);
+  vTriNorm = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * objectNormal);
+#else
+  vec4 twp = modelMatrix * vec4(transformed, 1.0);
+  vTriNorm = normalize(mat3(modelMatrix) * objectNormal);
+#endif
+vTriPos = twp.xyz;`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+uniform float uWetness;
+uniform float uWaterLevel;
+uniform float uTexScale;
+uniform float uMossStrength;
+varying vec3 vTriPos;
+varying vec3 vTriNorm;`
+        )
+        .replace(
+          '#include <map_fragment>',
+          `#ifdef USE_MAP
+  vec3 blendW = abs(normalize(vTriNorm));
+  blendW = pow(blendW, vec3(4.0));
+  blendW /= max(0.0001, blendW.x + blendW.y + blendW.z);
+  vec3 cx = texture2D(map, vTriPos.yz * uTexScale).rgb;
+  vec3 cy = texture2D(map, vTriPos.xz * uTexScale).rgb;
+  vec3 cz = texture2D(map, vTriPos.xy * uTexScale).rgb;
+  vec3 triCol = cx * blendW.x + cy * blendW.y + cz * blendW.z;
+  // Subtle organic coastal moss/lichen dusting on upward ledges
+  float mossMask = smoothstep(0.56, 0.88, normalize(vTriNorm).y) * uMossStrength;
+  triCol = mix(triCol, vec3(0.24, 0.29, 0.16), mossMask * 0.48);
+  // Darken rock wetted by rain or coastal ocean splash line
+  float shoreWet = 1.0 - smoothstep(uWaterLevel - 0.5, uWaterLevel + 4.8, vTriPos.y);
+  float rockWet = max(shoreWet, uWetness * 0.52);
+  triCol *= mix(1.0, 0.54, rockWet);
+  diffuseColor.rgb *= triCol;
+#endif`
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+float shoreWetR = 1.0 - smoothstep(uWaterLevel - 0.5, uWaterLevel + 4.8, vTriPos.y);
+float rockWetR = max(shoreWetR, uWetness * 0.55);
+roughnessFactor = mix(roughnessFactor, 0.28, rockWetR * 0.78);`
+        );
+    };
+  }
+
+  /** Subtle organic wind sway + soft ambient bounce so thin backlit grass/bush cards never turn black! */
+  private applyFoliageWindShader(mat: THREE.MeshStandardMaterial, amplitude: number, lift = 0.0): void {
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = this.wetUniforms.uTime;
+      shader.uniforms.uWindAmp = { value: amplitude };
+      shader.uniforms.uBounceLift = { value: lift };
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nuniform float uTime;\nuniform float uWindAmp;')
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+float heightWeight = clamp(transformed.y * 0.22, 0.0, 1.0);
+#ifdef USE_INSTANCING
+  vec3 wOff = vec3(instanceMatrix[3][0], 0.0, instanceMatrix[3][2]);
+#else
+  vec3 wOff = vec3(0.0);
+#endif
+float sway = sin(uTime * 1.45 + wOff.x * 0.19 + wOff.z * 0.17 + transformed.y * 0.4) * uWindAmp * heightWeight;
+transformed.x += sway;
+transformed.z += sway * 0.55;`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform float uBounceLift;')
+        .replace(
+          '#include <lights_fragment_end>',
+          `#include <lights_fragment_end>
+reflectedLight.indirectDiffuse += diffuseColor.rgb * uBounceLift;`
+        );
+    };
   }
 
   private buildCoastalTerrainAndProps(
@@ -1043,33 +1274,49 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
     hillsidePBR: ReturnType<typeof createHillsideTextures>,
     barkPBR: ReturnType<typeof createBarkTextures>,
     mudPBR: ReturnType<typeof createMudTextures>,
+    pineTex: THREE.CanvasTexture,
+    shrubTex: THREE.CanvasTexture,
+    grassTex: THREE.CanvasTexture,
     chevronTex: THREE.CanvasTexture
   ): void {
+    // Smooth organic granite cliffs, sea stacks & boulders with world-space triplanar PBR!
     const rockMat = new THREE.MeshStandardMaterial({
       map: rockPBR.map,
-      normalMap: rockPBR.normalMap,
-      normalScale: new THREE.Vector2(1.2, 1.2),
       roughnessMap: rockPBR.roughnessMap,
-      color: 0xb6a38d,
-      roughness: 0.82,
+      color: 0xc2b6a6,
+      roughness: 0.88,
       metalness: 0.04,
-      flatShading: true,
+      envMapIntensity: 1.05,
     });
+    this.applyTriplanarRockShader(rockMat, 0.065, this.road.waterLevel, 0.65);
+
     const seaStackMat = new THREE.MeshStandardMaterial({
       map: rockPBR.map,
-      normalMap: rockPBR.normalMap,
-      color: 0x8f8273,
-      roughness: 0.78,
-      metalness: 0.04,
-      flatShading: true,
+      roughnessMap: rockPBR.roughnessMap,
+      color: 0xa49b8e,
+      roughness: 0.82,
+      metalness: 0.05,
+      envMapIntensity: 1.25,
     });
+    this.applyTriplanarRockShader(seaStackMat, 0.085, this.road.waterLevel, 0.35);
+
+    const boulderMat = new THREE.MeshStandardMaterial({
+      map: rockPBR.map,
+      roughnessMap: rockPBR.roughnessMap,
+      color: 0xffffff,
+      roughness: 0.84,
+      metalness: 0.03,
+      envMapIntensity: 1.15,
+    });
+    this.applyTriplanarRockShader(boulderMat, 0.38, this.road.waterLevel, 0.9);
+
     const barkMat = new THREE.MeshStandardMaterial({
       map: barkPBR.map,
       normalMap: barkPBR.normalMap,
-      normalScale: new THREE.Vector2(1.35, 1.35),
+      normalScale: new THREE.Vector2(1.4, 1.4),
       roughnessMap: barkPBR.roughnessMap,
       roughness: 0.52,
-      envMapIntensity: 1.15,
+      envMapIntensity: 1.05,
     });
     this.barkMatRef = barkMat;
 
@@ -1085,24 +1332,41 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
     });
     this.mudMatRef = mudMat;
 
+    // Lush alpha-cutout Monterey pine/cypress needles with subtle wind sway & soft crown bounce!
     const foliageMat = new THREE.MeshStandardMaterial({
+      map: pineTex,
+      alphaTest: 0.36,
+      side: THREE.DoubleSide,
       color: 0xffffff,
-      roughness: 0.76,
+      roughness: 0.72,
       metalness: 0.0,
-      flatShading: true,
+      envMapIntensity: 1.05,
     });
+    this.applyFoliageWindShader(foliageMat, 0.14, 0.22);
+
+    // Organic alpha-cutout coastal chaparral shrubs
     const bushMat = new THREE.MeshStandardMaterial({
+      map: shrubTex,
+      alphaTest: 0.34,
+      side: THREE.DoubleSide,
       color: 0xffffff,
-      roughness: 0.84,
-      flatShading: true,
+      roughness: 0.78,
+      metalness: 0.0,
+      envMapIntensity: 1.1,
     });
-    const boulderMat = new THREE.MeshStandardMaterial({
-      map: rockPBR.map,
-      normalMap: rockPBR.normalMap,
+    this.applyFoliageWindShader(bushMat, 0.08, 0.36);
+
+    // Coastal wild grass tufts breaking up the mud-to-hillside edge!
+    const grassMat = new THREE.MeshStandardMaterial({
+      map: grassTex,
+      alphaTest: 0.32,
+      side: THREE.DoubleSide,
       color: 0xffffff,
-      roughness: 0.74,
-      flatShading: true,
+      roughness: 0.8,
+      metalness: 0.0,
+      envMapIntensity: 1.15,
     });
+    this.applyFoliageWindShader(grassMat, 0.11, 0.45);
 
     // 1. Dedicated wet MUD / GRAVEL shoulder embankment strip right behind the guardrail!
     const N = this.road.sampleCount;
@@ -1193,15 +1457,14 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
     vergeMesh.receiveShadow = true;
     this.group.add(vergeMesh);
 
-    // Procedural multi-layer geometries for GPU InstancedMesh batching
-    const cliffGeo = this.createCraggyRockGeometry(1.4, true);
-    const stackGeo = this.createCraggyRockGeometry(4.2, false);
-    const boulderGeo = this.createCraggyRockGeometry(7.7, false);
-    const bushGeo = this.createCraggyRockGeometry(2.9, true);
-    const trunkGeo = new THREE.CylinderGeometry(0.18, 0.36, 4.4, 7);
-    const tier1Geo = this.createFlutedPineTierGeometry(3.2, 0.7, 3.6, 8);
-    const tier2Geo = this.createFlutedPineTierGeometry(2.45, 0.55, 3.2, 7);
-    const tier3Geo = this.createFlutedPineTierGeometry(1.55, 0.08, 2.8, 6);
+    // Procedural high-detail organic geometries (detail=2 smooth rocks = 4x faster, equally crisp!)
+    const cliffGeo = this.createCraggyRockGeometry(1.4, true, 2);
+    const stackGeo = this.createCraggyRockGeometry(4.2, false, 3);
+    const boulderGeo = this.createCraggyRockGeometry(7.7, false, 2);
+    const bushGeo = this.createFoliageClusterGeometry(2.15, 1.35, 4);
+    const grassGeo = this.createFoliageClusterGeometry(1.05, 0.78, 3);
+    const trunkGeo = this.createOrganicTrunkGeometry();
+    const canopyGeo = this.createOrganicPineCanopyGeometry();
 
     // Curve-warning chevron sign geometry + post
     const chevPostGeo = new THREE.CylinderGeometry(0.05, 0.055, 2.0, 6);
@@ -1231,18 +1494,19 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
     const boulderCols: THREE.Color[] = [];
     const bushMats: THREE.Matrix4[] = [];
     const bushCols: THREE.Color[] = [];
+    const grassMats: THREE.Matrix4[] = [];
+    const grassCols: THREE.Color[] = [];
     const trunkMats: THREE.Matrix4[] = [];
-    const t1Mats: THREE.Matrix4[] = [];
-    const t2Mats: THREE.Matrix4[] = [];
-    const t3Mats: THREE.Matrix4[] = [];
+    const canopyMats: THREE.Matrix4[] = [];
     const treeCols: THREE.Color[] = [];
     const chevPostMats: THREE.Matrix4[] = [];
     const chevBoardMats: THREE.Matrix4[] = [];
     const studMats: THREE.Matrix4[] = [];
 
-    const treePalette = [0x2e4a2b, 0x3a5a33, 0x263d28, 0x466139, 0x344e2e];
-    const bushPalette = [0x4c5e34, 0x5d6a3c, 0x3f522f, 0x6a6c40];
-    const rockPalette = [0x9e8f7c, 0x8a7f72, 0xb0a08c, 0x7a7168];
+    const treePalette = [0xcad6c2, 0xb6c8b0, 0xd8d6bc, 0xa8bca2, 0xc2ceb6];
+    const bushPalette = [0xd4d6bc, 0xc2caa8, 0xb4be9c, 0xd8cfa8];
+    const grassPalette = [0xdcd6b4, 0xc6cc9e, 0xe2d2a0, 0xb2be92];
+    const rockPalette = [0xc8c0b4, 0xb2aaa0, 0xd0c6b6, 0x9e9890];
 
     const dummy = new THREE.Object3D();
 
@@ -1275,14 +1539,29 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
         chevPostMats.push(dummy.matrix.clone());
 
         dummy.position.set(cp.x, cp.y + 1.75, cp.z);
-        // Flip chevron 180 deg around Y if pointing left
         dummy.rotation.set(0, outSide === 1 ? yaw : yaw + Math.PI, 0);
         dummy.updateMatrix();
         chevBoardMats.push(dummy.matrix.clone());
       }
 
+      // Rich coastal grass tufts right along guardrail shoulder & mud-to-hillside seam!
+      for (let gr = 0; gr < 3; gr++) {
+        const gDist = ROAD_HALF_WIDTH + 1.0 + h(110 + gr) * 8.6;
+        const gp = s.pos.clone().addScaledVector(s.right, gDist);
+        const gLift = gDist < ROAD_HALF_WIDTH + 6.8
+          ? Math.max(0, (gDist - ROAD_HALF_WIDTH) / 6.8) * 0.42
+          : 0.42 + ((gDist - ROAD_HALF_WIDTH - 6.8) / 15.2) * 1.25;
+        const gs = 0.65 + h(120 + gr) * 0.85;
+        dummy.position.set(gp.x, gp.y + gLift - 0.1, gp.z);
+        dummy.rotation.set(0, h(130 + gr) * Math.PI * 2, 0);
+        dummy.scale.set(gs * (0.9 + h(140 + gr) * 0.45), gs * (0.75 + h(150 + gr) * 0.5), gs);
+        dummy.updateMatrix();
+        grassMats.push(dummy.matrix.clone());
+        grassCols.push(new THREE.Color(grassPalette[Math.floor(h(160 + gr) * grassPalette.length)]));
+      }
+
       if (i % 6 === 0) {
-        // STRICT clearance inland cliffs
+        // STRICT clearance inland cliffs (organic smooth weathered granite)
         const sx = 20 + h(2) * 24;
         const sy = 15 + h(3) * 26;
         const sz = 24 + h(4) * 26;
@@ -1294,74 +1573,66 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
         dummy.updateMatrix();
         cliffMats.push(dummy.matrix.clone());
 
-        // Multi-tiered procedural coastal pines with per-instance color variation
+        // Lush organic Monterey pines with alpha-cutout drooping needle boughs!
         for (let t = 0; t < 3; t++) {
-          const tDist = ROAD_HALF_WIDTH + 4.8 + h(10 + t) * 16;
+          const tDist = ROAD_HALF_WIDTH + 5.2 + h(10 + t) * 16;
           const tp = s.pos.clone().addScaledVector(s.right, tDist);
-          const groundLift = Math.min(1.05, ((tDist - ROAD_HALF_WIDTH) / 16) * 1.05);
-          const sc = 0.78 + h(20 + t) * 0.85;
+          const groundLift = tDist < ROAD_HALF_WIDTH + 6.8
+            ? ((tDist - ROAD_HALF_WIDTH) / 6.8) * 0.42
+            : 0.42 + Math.min(1.3, ((tDist - ROAD_HALF_WIDTH - 6.8) / 15.2) * 1.25);
+          const sc = 0.85 + h(20 + t) * 0.82;
           const ry = h(30 + t) * Math.PI * 2;
           const tiltX = (h(35 + t) - 0.5) * 0.08;
           const tiltZ = (h(36 + t) - 0.5) * 0.08;
 
-          dummy.position.set(tp.x, tp.y + groundLift + 1.9 * sc, tp.z);
+          dummy.position.set(tp.x, tp.y + groundLift - 0.25, tp.z);
           dummy.rotation.set(tiltX, ry, tiltZ);
-          dummy.scale.set(sc, sc, sc);
+          dummy.scale.set(sc, sc * (0.9 + h(24 + t) * 0.28), sc);
           dummy.updateMatrix();
           trunkMats.push(dummy.matrix.clone());
-
-          dummy.position.set(tp.x, tp.y + groundLift + 4.1 * sc, tp.z);
-          dummy.updateMatrix();
-          t1Mats.push(dummy.matrix.clone());
-
-          dummy.position.set(tp.x, tp.y + groundLift + 6.4 * sc, tp.z);
-          dummy.rotation.set(tiltX, ry + 0.8, tiltZ);
-          dummy.updateMatrix();
-          t2Mats.push(dummy.matrix.clone());
-
-          dummy.position.set(tp.x, tp.y + groundLift + 8.3 * sc, tp.z);
-          dummy.rotation.set(tiltX, ry + 1.7, tiltZ);
-          dummy.updateMatrix();
-          t3Mats.push(dummy.matrix.clone());
-
+          canopyMats.push(dummy.matrix.clone());
           treeCols.push(new THREE.Color(treePalette[Math.floor(h(42 + t) * treePalette.length)]));
         }
 
-        // Roadside granite boulders & scree
+        // Embedded mossy coastal boulders (seated deeply into soil so zero floating!)
         for (let b = 0; b < 2; b++) {
-          const bDist = ROAD_HALF_WIDTH + 2.4 + h(60 + b) * 11;
+          const bDist = ROAD_HALF_WIDTH + 2.6 + h(60 + b) * 11;
           const bp = s.pos.clone().addScaledVector(s.right, bDist);
-          const gLift = Math.min(1.05, ((bDist - ROAD_HALF_WIDTH) / 16) * 1.05);
-          const bs = 0.55 + h(64 + b) * 1.15;
-          dummy.position.set(bp.x, bp.y + gLift + bs * 0.15, bp.z);
-          dummy.rotation.set(h(68 + b), h(70 + b) * Math.PI, h(72 + b));
-          dummy.scale.set(bs * 1.25, bs * 0.72, bs);
+          const gLift = bDist < ROAD_HALF_WIDTH + 6.8
+            ? ((bDist - ROAD_HALF_WIDTH) / 6.8) * 0.42
+            : 0.42 + Math.min(1.1, ((bDist - ROAD_HALF_WIDTH - 6.8) / 15.2) * 1.25);
+          const bs = 0.52 + h(64 + b) * 1.05;
+          dummy.position.set(bp.x, bp.y + gLift - bs * 0.16, bp.z);
+          dummy.rotation.set(h(68 + b) * 0.6, h(70 + b) * Math.PI * 2, h(72 + b) * 0.6);
+          dummy.scale.set(bs * 1.32, bs * 0.64, bs * 1.08);
           dummy.updateMatrix();
           boulderMats.push(dummy.matrix.clone());
           boulderCols.push(new THREE.Color(rockPalette[Math.floor(h(75 + b) * rockPalette.length)]));
         }
 
-        // Chaparral coastal shrubs / bushes scattered along slope (clear of guardrail posts)
+        // Organic alpha-cutout chaparral shrubs
         for (let sh = 0; sh < 3; sh++) {
-          const shDist = ROAD_HALF_WIDTH + 3.4 + h(80 + sh) * 14;
+          const shDist = ROAD_HALF_WIDTH + 3.2 + h(80 + sh) * 14;
           const shp = s.pos.clone().addScaledVector(s.right, shDist);
-          const gLift = Math.min(1.05, ((shDist - ROAD_HALF_WIDTH) / 16) * 1.05);
-          const ss = 0.75 + h(85 + sh) * 1.2;
-          dummy.position.set(shp.x, shp.y + gLift + ss * 0.18, shp.z);
+          const gLift = shDist < ROAD_HALF_WIDTH + 6.8
+            ? ((shDist - ROAD_HALF_WIDTH) / 6.8) * 0.42
+            : 0.42 + Math.min(1.2, ((shDist - ROAD_HALF_WIDTH - 6.8) / 15.2) * 1.25);
+          const ss = 0.8 + h(85 + sh) * 1.1;
+          dummy.position.set(shp.x, shp.y + gLift - 0.14, shp.z);
           dummy.rotation.set(0, h(90 + sh) * Math.PI * 2, 0);
-          dummy.scale.set(ss * 1.35, ss * 0.55, ss * 1.2);
+          dummy.scale.set(ss * 1.15, ss * 0.9, ss * 1.15);
           dummy.updateMatrix();
           bushMats.push(dummy.matrix.clone());
           bushCols.push(new THREE.Color(bushPalette[Math.floor(h(95 + sh) * bushPalette.length)]));
         }
       }
 
-      // Jagged sunlit sea stacks rising cleanly from the bay
+      // Jagged sunlit sea stacks rising cleanly from the ocean with wet dark base!
       if (i % 22 === 0) {
         const sSize = 9 + h(51) * 18;
         const sDist = -(ROAD_HALF_WIDTH + sSize * 1.45 + 34 + h(50) * 95);
         const sp = s.pos.clone().addScaledVector(s.right, sDist);
-        dummy.position.set(sp.x, sSize * 0.25 - 3, sp.z);
+        dummy.position.set(sp.x, sSize * 0.2 - 3.5, sp.z);
         dummy.rotation.set((h(53) - 0.5) * 0.2, h(52) * Math.PI * 2, (h(54) - 0.5) * 0.2);
         dummy.scale.set(sSize * 1.25, sSize * 1.05, sSize * 0.92);
         dummy.updateMatrix();
@@ -1393,10 +1664,9 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
     pushInst(stackGeo, seaStackMat, stackMats, false);
     pushInst(boulderGeo, boulderMat, boulderMats, true, boulderCols);
     pushInst(bushGeo, bushMat, bushMats, false, bushCols);
+    pushInst(grassGeo, grassMat, grassMats, false, grassCols);
     pushInst(trunkGeo, barkMat, trunkMats, true);
-    pushInst(tier1Geo, foliageMat, t1Mats, true, treeCols);
-    pushInst(tier2Geo, foliageMat, t2Mats, true, treeCols);
-    pushInst(tier3Geo, foliageMat, t3Mats, true, treeCols);
+    pushInst(canopyGeo, foliageMat, canopyMats, false, treeCols);
     pushInst(chevPostGeo, barkMat, chevPostMats, true);
     pushInst(chevBoardGeo, chevMat, chevBoardMats, true);
     pushInst(studGeo, studMat, studMats, false);
@@ -1589,6 +1859,206 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
     this.sunLight.target.updateMatrixWorld();
   }
 
+  /** Builds a seated realistic human driver silhouette with jacket, skin tone, hair/helmet & hands on wheel. */
+  private createTrafficDriver(styleIdx: number, isOpenExotic: boolean): THREE.Group {
+    const g = new THREE.Group();
+
+    const jacketColors = [0x22262c, 0x2c3b52, 0x5c2626, 0x3b4a36, 0x6b5340, 0x30333a, 0x4b3f52];
+    const skinColors = [0xdfb89c, 0xc99672, 0x9b6e4f, 0xe4c6ac, 0xb88462];
+    const hairColors = [0x1c1714, 0x3b2a1e, 0x5c4732, 0x252424, 0x766c62];
+
+    const jacketMat = new THREE.MeshStandardMaterial({
+      color: jacketColors[styleIdx % jacketColors.length],
+      roughness: 0.78,
+      metalness: 0.04,
+    });
+    const skinMat = new THREE.MeshStandardMaterial({
+      color: skinColors[styleIdx % skinColors.length],
+      roughness: 0.68,
+      metalness: 0.0,
+    });
+    const hairMat = new THREE.MeshStandardMaterial({
+      color: hairColors[styleIdx % hairColors.length],
+      roughness: 0.85,
+    });
+    const helmetMat = new THREE.MeshPhysicalMaterial({
+      color: styleIdx % 2 === 0 ? 0x1a1e24 : 0xd6d8dc,
+      metalness: 0.4,
+      roughness: 0.22,
+      clearcoat: 1.0,
+    });
+    const visorMat = new THREE.MeshStandardMaterial({
+      color: 0x0b1016,
+      metalness: 0.9,
+      roughness: 0.08,
+    });
+
+    // Seated torso (+Z forward)
+    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.145, 0.25, 6, 10), jacketMat);
+    torso.scale.set(1.22, 1.0, 0.82);
+    torso.position.set(0, 0.16, -0.04);
+    torso.rotation.x = -0.22;
+    g.add(torso);
+
+    const shoulders = new THREE.Mesh(new THREE.CapsuleGeometry(0.082, 0.21, 5, 10), jacketMat);
+    shoulders.rotation.z = Math.PI / 2;
+    shoulders.position.set(0, 0.28, -0.05);
+    g.add(shoulders);
+
+    // Head (+Z forward)
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.105, 14, 12), isOpenExotic ? helmetMat : skinMat);
+    head.scale.set(0.95, 1.08, 1.06);
+    head.position.set(0, 0.42, -0.02);
+    g.add(head);
+
+    if (isOpenExotic) {
+      const visor = new THREE.Mesh(
+        new THREE.SphereGeometry(0.108, 12, 8, Math.PI * 0.22, Math.PI * 0.56, Math.PI * 0.34, Math.PI * 0.28),
+        visorMat
+      );
+      visor.scale.set(0.95, 1.08, 1.06);
+      visor.position.set(0, 0.42, -0.02);
+      g.add(visor);
+    } else {
+      // Natural hair cap + subtle sunglasses
+      const hair = new THREE.Mesh(
+        new THREE.SphereGeometry(0.11, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.54),
+        hairMat
+      );
+      hair.scale.set(0.96, 1.04, 1.08);
+      hair.position.set(0, 0.432, -0.03);
+      hair.rotation.x = -0.26;
+      g.add(hair);
+
+      const shades = new THREE.Mesh(new THREE.BoxGeometry(0.145, 0.034, 0.045), visorMat);
+      shades.position.set(0, 0.43, 0.085);
+      g.add(shades);
+    }
+
+    // Both arms reaching forward onto the steering wheel (+Z)
+    const armGeo = new THREE.CylinderGeometry(0.032, 0.042, 0.46, 8);
+    armGeo.rotateX(Math.PI / 2 - 0.14);
+    for (const side of [-1, 1]) {
+      const arm = new THREE.Mesh(armGeo, jacketMat);
+      arm.position.set(side * 0.15, 0.27, 0.18);
+      arm.rotation.y = -side * 0.18;
+      g.add(arm);
+
+      const hand = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 8), isOpenExotic ? visorMat : skinMat);
+      hand.position.set(side * 0.115, 0.31, 0.4);
+      g.add(hand);
+    }
+
+    return g;
+  }
+
+  private trafficTemplates = new Map<string, { scene: THREE.Group; seatPos: [number, number, number]; length: number }>();
+
+  /** Normalizes any real car GLB so +Z is forward, center XZ = 0, and tires sit flush at y = 0. */
+  private normalizeCarModel(raw: THREE.Object3D, targetLen: number, extraRotY = 0): THREE.Group {
+    const holder = new THREE.Group();
+    const inner = raw.clone(true);
+    inner.rotation.y = extraRotY;
+    holder.add(inner);
+    holder.updateMatrixWorld(true);
+
+    let box = new THREE.Box3().setFromObject(holder);
+    let size = box.getSize(new THREE.Vector3());
+    // Ensure longest horizontal dimension aligns along Z axis
+    if (size.x > size.z * 1.15) {
+      inner.rotation.y += Math.PI / 2;
+      holder.updateMatrixWorld(true);
+      box = new THREE.Box3().setFromObject(holder);
+      size = box.getSize(new THREE.Vector3());
+    }
+
+    const scale = targetLen / Math.max(0.0001, size.z);
+    inner.scale.multiplyScalar(scale);
+    holder.updateMatrixWorld(true);
+    box = new THREE.Box3().setFromObject(holder);
+    const center = box.getCenter(new THREE.Vector3());
+    inner.position.x -= center.x;
+    inner.position.z -= center.z;
+    inner.position.y -= box.min.y;
+    holder.updateMatrixWorld(true);
+    return holder;
+  }
+
+  /** Applies real GLB model + unique metallic paint + semi-transparent glass + seated driver to a traffic slot. */
+  private applyRealTrafficCar(
+    car: TrafficCar,
+    kind: 'ferrari' | 'charger' | 'cherokee' | 'bmw' | 'city',
+    model: THREE.Group,
+    paintHex: number,
+    sharedGlass: THREE.MeshPhysicalMaterial,
+    sharedRim: THREE.MeshStandardMaterial,
+    seatPos: [number, number, number]
+  ): void {
+    // Remove previous car meshes except the contact AO shadow plane at index 0
+    while (car.mesh.children.length > 1) {
+      car.mesh.remove(car.mesh.children[car.mesh.children.length - 1]);
+    }
+
+    const clone = model.clone(true);
+    const bodyMat = new THREE.MeshPhysicalMaterial({
+      color: paintHex,
+      metalness: 0.72,
+      roughness: 0.2,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.05,
+      envMapIntensity: 1.55,
+    });
+
+    const newWheels: THREE.Object3D[] = [];
+    clone.traverse((obj) => {
+      if (!(obj as THREE.Mesh).isMesh) return;
+      const mesh = obj as THREE.Mesh;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+
+      const name = (mesh.name || '').toLowerCase();
+      const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+      const mName = ((mat as THREE.Material)?.name || '').toLowerCase();
+
+      // Track spinning wheel nodes where available
+      if (kind === 'ferrari' && ['wheel_fl', 'wheel_fr', 'wheel_rl', 'wheel_rr'].includes(name)) {
+        newWheels.push(mesh);
+      } else if (kind === 'city' && /^wheel(fl|fr|rl|rr)$/.test(name)) {
+        newWheels.push(mesh);
+      }
+
+      // Recolor primary exterior car paint while keeping iconic trim, headlights, badges & tires intact!
+      if (kind === 'ferrari') {
+        if (name === 'body') mesh.material = bodyMat;
+        else if (name === 'glass') mesh.material = sharedGlass;
+        else if (name === 'lights_red') mesh.material = car.brakeMat;
+        else if (name === 'lights') mesh.material = car.headMat;
+        else if (['rim_fl', 'rim_fr', 'rim_rl', 'rim_rr'].includes(name)) mesh.material = sharedRim;
+      } else if (kind === 'charger') {
+        if (mName.includes('color_ch')) mesh.material = bodyMat;
+        else if (mName.includes('windows') || mName.includes('d_glass')) mesh.material = sharedGlass;
+      } else if (kind === 'cherokee') {
+        if (mName.includes('carskin')) mesh.material = bodyMat;
+        else if (mName.includes('windshield') || mName.includes('window')) mesh.material = sharedGlass;
+      } else if (kind === 'bmw') {
+        // Preserve authentic BMW M3 GTR livery OR softly tint non-textured paint
+        if (mName.includes('glass')) mesh.material = sharedGlass;
+      } else if (kind === 'city') {
+        if (mName.includes('body')) mesh.material = bodyMat;
+        else if (mName.includes('glass')) mesh.material = sharedGlass;
+      }
+    });
+
+      // Keep car meshes scaled cleanly and seat the driver INSIDE the cabin (never clipping roof/doors!)
+      const driver = this.createTrafficDriver(car.id, kind === 'ferrari');
+      const dScale = kind === 'ferrari' ? 0.94 : kind === 'cherokee' ? 0.88 : 0.82;
+      driver.scale.setScalar(dScale);
+      driver.position.set(seatPos[0], seatPos[1], seatPos[2]);
+      car.mesh.add(clone);
+      car.mesh.add(driver);
+      car.wheels = newWheels;
+  }
+
   public upgradeTrafficWithModel(template: THREE.Object3D): void {
     const paintColors = [
       0xdce1e8, // pearl silver
@@ -1599,70 +2069,104 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
       0x8c5530, // bronze metallic
       0x1f2228, // obsidian black
       0x6b2824, // burgundy metallic
+      0x5a6b78, // steel blue
+      0xb6aca0, // warm sand silver
     ];
     const sharedGlass = new THREE.MeshPhysicalMaterial({
-      color: 0x131b24,
-      metalness: 0.2,
+      color: 0x162230,
+      metalness: 0.15,
       roughness: 0.05,
       clearcoat: 1.0,
       transparent: true,
-      opacity: 0.72,
-      envMapIntensity: 1.6,
+      opacity: 0.42, // crystal-clear tinted glass so every driver is visible!
+      envMapIntensity: 1.5,
+      depthWrite: false,
+      side: THREE.DoubleSide,
     });
-    const sharedRim = new THREE.MeshStandardMaterial({
-      color: 0xcbd1d8,
-      metalness: 0.9,
-      roughness: 0.22,
-    });
+    const sharedRim = new THREE.MeshStandardMaterial({ color: 0xcbd1d8, metalness: 0.9, roughness: 0.22 });
 
+    // First swap in the real Ferrari 458 immediately so zero placeholder boxes ever show during load
+    const ferrariNorm = this.normalizeCarModel(template, 4.53, Math.PI);
+    this.trafficTemplates.set('ferrari', { scene: ferrariNorm, seatPos: [0.346, 0.505, -0.1], length: 4.53 });
     for (const car of this.traffic) {
-      // Remove boxy placeholder children except the soft contact AO shadow plane at index 0
-      while (car.mesh.children.length > 1) {
-        car.mesh.remove(car.mesh.children[car.mesh.children.length - 1]);
-      }
+      this.applyRealTrafficCar(
+        car,
+        'ferrari',
+        ferrariNorm,
+        car.id === 2 ? 0xe4e2dc : car.id === 9 ? 0x1f4537 : paintColors[car.id % paintColors.length],
+        sharedGlass,
+        sharedRim,
+        [0.346, 0.505, -0.1]
+      );
+    }
 
-      const clone = template.clone(true);
-      // Traffic cars use +Z as forward, whereas ferrari.glb faces -Z -> rotate Y by PI!
-      clone.rotation.y = Math.PI;
-      clone.position.y = 0.0;
+    // Load 4 additional REAL high-detail Sketchfab car GLBs in parallel to diversify the entire highway!
+    const gltfLoader = new GLTFLoader();
+    const specs: Array<{
+      kind: 'charger' | 'cherokee' | 'bmw' | 'city';
+      url: string;
+      length: number;
+      rotY: number;
+      seatPos: [number, number, number];
+      carIds: number[];
+    }> = [
+      {
+        kind: 'charger',
+        url: './models/traffic/charger_sedan.glb',
+        length: 5.05,
+        rotY: 0, // verified: headZ = +0.02, tailZ = -0.02 -> +Z forward
+        seatPos: [0.38, 0.68, 0.08],
+        carIds: [0, 4, 8, 12],
+      },
+      {
+        kind: 'cherokee',
+        url: './models/traffic/cherokee_suv.glb',
+        length: 4.86,
+        rotY: Math.PI, // FIXED: raw model had headZ = -2.11, tailZ = +2.29 -> flip to +Z forward!
+        seatPos: [0.40, 0.90, 0.08],
+        carIds: [1, 5, 10],
+      },
+      {
+        kind: 'bmw',
+        url: './models/traffic/bmw_coupe.glb',
+        length: 4.62,
+        rotY: 0, // verified: tailZ = -0.02 -> +Z forward
+        seatPos: [0.35, 0.58, -0.06],
+        carIds: [3, 7, 11],
+      },
+      {
+        kind: 'city',
+        url: './models/traffic/city_car.glb',
+        length: 4.25,
+        rotY: 0, // verified: WheelFL z = +133.6, WheelRL z = -110.05 -> +Z forward
+        seatPos: [0.34, 0.62, -0.02],
+        carIds: [6, 13],
+      },
+    ];
 
-      const bodyMat = new THREE.MeshPhysicalMaterial({
-        color: paintColors[car.id % paintColors.length],
-        metalness: 0.72,
-        roughness: 0.22,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.06,
-        envMapIntensity: 1.5,
-      });
-
-      const body = clone.getObjectByName('body') as THREE.Mesh | undefined;
-      if (body) body.material = bodyMat;
-      const glass = clone.getObjectByName('glass') as THREE.Mesh | undefined;
-      if (glass) glass.material = sharedGlass;
-      const lightsRed = clone.getObjectByName('lights_red') as THREE.Mesh | undefined;
-      if (lightsRed) lightsRed.material = car.brakeMat;
-      const lightsFront = clone.getObjectByName('lights') as THREE.Mesh | undefined;
-      if (lightsFront) lightsFront.material = car.headMat;
-      for (const rn of ['rim_fl', 'rim_fr', 'rim_rl', 'rim_rr']) {
-        const rm = clone.getObjectByName(rn) as THREE.Mesh | undefined;
-        if (rm) rm.material = sharedRim;
-      }
-
-      const newWheels: THREE.Object3D[] = [];
-      for (const wn of ['wheel_fl', 'wheel_fr', 'wheel_rl', 'wheel_rr']) {
-        const w = clone.getObjectByName(wn);
-        if (w) newWheels.push(w);
-      }
-
-      clone.traverse((obj) => {
-        if ((obj as THREE.Mesh).isMesh) {
-          obj.castShadow = true;
-          obj.receiveShadow = true;
-        }
-      });
-
-      car.wheels = newWheels;
-      car.mesh.add(clone);
+    for (const spec of specs) {
+      gltfLoader.load(
+        spec.url,
+        (gltf) => {
+          const norm = this.normalizeCarModel(gltf.scene, spec.length, spec.rotY);
+          this.trafficTemplates.set(spec.kind, { scene: norm, seatPos: spec.seatPos, length: spec.length });
+          for (const id of spec.carIds) {
+            const car = this.traffic.find((c) => c.id === id);
+            if (!car) continue;
+            this.applyRealTrafficCar(
+              car,
+              spec.kind,
+              norm,
+              paintColors[id % paintColors.length],
+              sharedGlass,
+              sharedRim,
+              spec.seatPos
+            );
+          }
+        },
+        undefined,
+        (err) => console.warn(`Could not load traffic model ${spec.url}:`, err)
+      );
     }
   }
 

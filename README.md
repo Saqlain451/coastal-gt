@@ -55,5 +55,8 @@ npm run build
 ## Asset Credits
 
 - **Ferrari 458 Italia (`ferrari.glb`)** by `vicent091036` (CC BY 4.0, via Three.js examples)
+- **2012 Dodge Charger R/T Sedan (`charger_sedan.glb`)** by `Ddiaz Design` (CC BY-NC-SA 4.0, via Sketchfab)
+- **2013 Jeep Grand Cherokee SRT8 (`cherokee_suv.glb`)** by `Galaxy Car Showroom` (CC BY 4.0, via Sketchfab)
+- **2005 BMW M3 GTR (`bmw_coupe.glb`)** by `OUTPISTON` (CC BY-NC-SA 4.0, via Sketchfab)
 - **Head Scan (`LeePerrySmith.glb`)** by Lee Perry-Smith (via Three.js examples)
 - **Storm Clouds HDRI (`approaching_storm_2k.hdr`)** from [Poly Haven](https://polyhaven.com/) (CC0)

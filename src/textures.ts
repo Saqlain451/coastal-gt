@@ -229,38 +229,79 @@ export function createRockTextures(maxAnisotropy: number): PBRSet {
   const [nC, nCtx] = makeCanvas(S, S);
   const [rC, rCtx] = makeCanvas(S, S);
 
-  aCtx.fillStyle = '#5c554c';
-  aCtx.fillRect(0, 0, S, S);
-  nCtx.fillStyle = 'rgb(128,128,255)';
-  nCtx.fillRect(0, 0, S, S);
-  rCtx.fillStyle = '#e5e5e5';
-  rCtx.fillRect(0, 0, S, S);
+  const aImg = aCtx.createImageData(S, S);
+  const nImg = nCtx.createImageData(S, S);
+  const rImg = rCtx.createImageData(S, S);
 
-  const aImg = aCtx.getImageData(0, 0, S, S);
-  const nImg = nCtx.getImageData(0, 0, S, S);
+  // Tileable multi-octave fractured granite/basalt heightfield (NO artificial horizontal stripes!)
+  const heights = new Float32Array(S * S);
+  const cracks = new Float32Array(S * S);
   for (let y = 0; y < S; y++) {
-    const strata = Math.sin(y * 0.09) * 14 + Math.sin(y * 0.27) * 8;
+    for (let x = 0; x < S; x++) {
+      const nx = x / S;
+      const ny = y / S;
+      const wx = fbm2(nx * 5.0 + 2.1, ny * 5.0 + 7.3, 3) * 0.25;
+      const wy = fbm2(nx * 5.0 + 9.4, ny * 5.0 + 1.7, 3) * 0.25;
+      const macro = fbm2((nx + wx) * 6.0, (ny + wy) * 6.0, 4);
+      const ridge = 1.0 - Math.abs(fbm2((nx + wy) * 10.0 + 4.2, (ny - wx) * 10.0 + 3.8, 3) * 2.0 - 1.0);
+      const crack = Math.pow(ridge, 6.0);
+      const grit = (hash2(x * 1.1, y * 1.1) - 0.5) * 0.12;
+      heights[y * S + x] = Math.max(0, Math.min(1, macro * 0.72 + (1 - crack) * 0.22 + grit));
+      cracks[y * S + x] = crack;
+    }
+  }
+
+  for (let y = 0; y < S; y++) {
     for (let x = 0; x < S; x++) {
       const idx = (y * S + x) * 4;
-      const n1 = (hash2(Math.floor(x / 6), Math.floor(y / 6)) - 0.5) * 32;
-      const n2 = (hash2(x * 0.8, y * 0.8) - 0.5) * 16;
-      const v = strata + n1 + n2;
-      aImg.data[idx] = Math.max(25, Math.min(220, 96 + v));
-      aImg.data[idx + 1] = Math.max(25, Math.min(210, 86 + v * 0.92));
-      aImg.data[idx + 2] = Math.max(20, Math.min(200, 74 + v * 0.8));
+      const h = heights[y * S + x];
+      const crack = cracks[y * S + x];
+      const lichen = fbm2((x / S) * 14.0 + 19.2, (y / S) * 14.0 + 5.7, 3);
+      const grain = (hash2(x * 0.9, y * 0.9) - 0.5) * 14;
 
-      nImg.data[idx] = Math.max(0, Math.min(255, 128 + (hash2(x + 2, y) - hash2(x - 2, y)) * 68));
-      nImg.data[idx + 1] = Math.max(0, Math.min(255, 128 + (Math.cos(y * 0.09) * 28 + (hash2(x, y + 2) - hash2(x, y - 2)) * 52)));
-      nImg.data[idx + 2] = 235;
+      let r = 88 + h * 62 + grain;
+      let g = 86 + h * 58 + grain;
+      let b = 82 + h * 52 + grain;
+
+      const fissureAO = 1.0 - crack * 0.58;
+      r *= fissureAO;
+      g *= fissureAO;
+      b *= fissureAO;
+
+      if (lichen > 0.62 && crack < 0.25) {
+        const lm = Math.min(1, (lichen - 0.62) * 3.8);
+        r = r * (1 - lm * 0.45) + 112 * (lm * 0.45);
+        g = g * (1 - lm * 0.45) + 120 * (lm * 0.45);
+        b = b * (1 - lm * 0.45) + 96 * (lm * 0.45);
+      }
+
+      aImg.data[idx] = Math.max(18, Math.min(220, r));
+      aImg.data[idx + 1] = Math.max(18, Math.min(220, g));
+      aImg.data[idx + 2] = Math.max(18, Math.min(220, b));
+      aImg.data[idx + 3] = 255;
+
+      const hx0 = heights[y * S + ((x - 1 + S) % S)];
+      const hx1 = heights[y * S + ((x + 1) % S)];
+      const hy0 = heights[((y - 1 + S) % S) * S + x];
+      const hy1 = heights[((y + 1) % S) * S + x];
+      nImg.data[idx] = Math.max(0, Math.min(255, 128 + (hx0 - hx1) * 420));
+      nImg.data[idx + 1] = Math.max(0, Math.min(255, 128 + (hy0 - hy1) * 420));
+      nImg.data[idx + 2] = 232;
+      nImg.data[idx + 3] = 255;
+
+      const rough = THREE.MathUtils.lerp(182, 242, Math.max(crack, lichen > 0.62 ? 0.6 : 0));
+      rImg.data[idx] = rImg.data[idx + 1] = rImg.data[idx + 2] = Math.round(rough);
+      rImg.data[idx + 3] = 255;
     }
   }
   aCtx.putImageData(aImg, 0, 0);
   nCtx.putImageData(nImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
 
   return {
-    map: configureTexture(aC, true, maxAnisotropy, 6, 4),
-    normalMap: configureTexture(nC, false, maxAnisotropy, 6, 4),
-    roughnessMap: configureTexture(rC, false, maxAnisotropy, 6, 4),
+    map: configureTexture(aC, true, maxAnisotropy, 1, 1),
+    normalMap: configureTexture(nC, false, maxAnisotropy, 1, 1),
+    roughnessMap: configureTexture(rC, false, maxAnisotropy, 1, 1),
   };
 }
 
@@ -738,6 +779,190 @@ export function createWaterRingTexture(): THREE.CanvasTexture {
   ctx.stroke();
 
   const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Procedural alpha-cutout coastal pine / Monterey cypress bough texture (512x512).
+ * Dense organic radiating pine needles on curved woody branchlets with natural sky gaps!
+ */
+export function createPineBranchTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const S = 512;
+  const [c, ctx] = makeCanvas(S, S);
+  ctx.clearRect(0, 0, S, S);
+
+  const rnd = (i: number) => hash2(i * 1.73, i * 0.41);
+
+  const drawNeedleFan = (cx: number, cy: number, baseAngle: number, len: number, shade: number, count: number) => {
+    for (let i = 0; i < count; i++) {
+      const spread = (i / Math.max(1, count - 1) - 0.5) * 1.85;
+      const a = baseAngle + spread + (rnd(i + cx * 0.3 + cy * 0.7) - 0.5) * 0.16;
+      const nl = len * (0.62 + rnd(i * 2.1 + cy) * 0.48);
+      const ex = cx + Math.cos(a) * nl;
+      const ey = cy + Math.sin(a) * nl;
+
+      const r = Math.round(28 + shade * 46 + (rnd(i + 9) - 0.5) * 14);
+      const g = Math.round(48 + shade * 68 + (rnd(i + 13) - 0.5) * 18);
+      const b = Math.round(24 + shade * 28 + (rnd(i + 17) - 0.5) * 10);
+
+      ctx.strokeStyle = `rgb(${r},${g},${b})`;
+      ctx.lineWidth = 2.6 + rnd(i + 3) * 1.8;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.quadraticCurveTo(
+        cx + Math.cos(a + 0.08) * nl * 0.5,
+        cy + Math.sin(a + 0.08) * nl * 0.5,
+        ex,
+        ey
+      );
+      ctx.stroke();
+    }
+  };
+
+  ctx.strokeStyle = '#3b2b1e';
+  ctx.lineWidth = 10;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(256, 496);
+  ctx.quadraticCurveTo(248, 310, 256, 62);
+  ctx.stroke();
+
+  const twigs: Array<{ y: number; side: number; len: number; ang: number }> = [
+    { y: 410, side: -1, len: 165, ang: -2.42 },
+    { y: 398, side: 1, len: 160, ang: -0.70 },
+    { y: 332, side: -1, len: 155, ang: -2.30 },
+    { y: 320, side: 1, len: 150, ang: -0.82 },
+    { y: 254, side: -1, len: 128, ang: -2.18 },
+    { y: 244, side: 1, len: 125, ang: -0.94 },
+    { y: 180, side: -1, len: 96, ang: -2.05 },
+    { y: 174, side: 1, len: 94, ang: -1.08 },
+    { y: 118, side: -1, len: 64, ang: -1.92 },
+    { y: 114, side: 1, len: 62, ang: -1.20 },
+  ];
+
+  for (const tw of twigs) {
+    ctx.strokeStyle = '#403023';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.moveTo(256, tw.y);
+    ctx.lineTo(256 + Math.cos(tw.ang) * tw.len * 0.78, tw.y + Math.sin(tw.ang) * tw.len * 0.78);
+    ctx.stroke();
+  }
+
+  for (const tw of twigs) {
+    for (const frac of [0.22, 0.5, 0.78]) {
+      const px = 256 + Math.cos(tw.ang) * tw.len * frac;
+      const py = tw.y + Math.sin(tw.ang) * tw.len * frac;
+      drawNeedleFan(px, py, tw.ang, 44 + frac * 18, 0.2 + frac * 0.35, 16);
+    }
+  }
+  drawNeedleFan(256, 400, -Math.PI / 2, 52, 0.18, 18);
+  drawNeedleFan(256, 290, -Math.PI / 2, 58, 0.34, 20);
+  drawNeedleFan(256, 175, -Math.PI / 2, 54, 0.54, 20);
+  drawNeedleFan(256, 82, -Math.PI / 2, 52, 0.76, 24);
+
+  for (const tw of twigs) {
+    const px = 256 + Math.cos(tw.ang) * tw.len * 0.85;
+    const py = tw.y + Math.sin(tw.ang) * tw.len * 0.85;
+    drawNeedleFan(px, py, tw.ang, 46, 0.78 + (1 - tw.y / S) * 0.25, 14);
+  }
+  drawNeedleFan(256, 60, -Math.PI / 2, 42, 0.92, 16);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.anisotropy = maxAnisotropy;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Procedural alpha-cutout coastal chaparral shrub / rosemary / sage bush card (256x256)
+ */
+export function createShrubTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const S = 256;
+  const [c, ctx] = makeCanvas(S, S);
+  ctx.clearRect(0, 0, S, S);
+
+  for (let s = 0; s < 11; s++) {
+    const spread = (s / 10 - 0.5) * 1.45;
+    const ang = -Math.PI / 2 + spread;
+    const len = 110 + hash2(s, 3.1) * 95;
+    const mx = 128 + Math.cos(ang) * len * 0.52;
+    const my = 248 + Math.sin(ang) * len * 0.52;
+    const ex = 128 + Math.cos(ang + (hash2(s, 9.2) - 0.5) * 0.2) * len;
+    const ey = 248 + Math.sin(ang + (hash2(s, 9.2) - 0.5) * 0.2) * len;
+
+    ctx.strokeStyle = '#3f3527';
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.moveTo(128, 250);
+    ctx.quadraticCurveTo(mx, my, ex, ey);
+    ctx.stroke();
+
+    for (let k = 0; k < 15; k++) {
+      const t = 0.22 + (k / 14) * 0.82;
+      const lx = (1 - t) * (1 - t) * 128 + 2 * (1 - t) * t * mx + t * t * ex;
+      const ly = (1 - t) * (1 - t) * 250 + 2 * (1 - t) * t * my + t * t * ey;
+      const side = k % 2 === 0 ? 1 : -1;
+      const la = ang + side * (0.45 + hash2(s * 7 + k, 1.3) * 0.55);
+      const lr = 8 + hash2(s * 3 + k, 4.7) * 11;
+      const shade = t * 0.72 + hash2(k, s) * 0.28;
+
+      ctx.save();
+      ctx.translate(lx, ly);
+      ctx.rotate(la);
+      ctx.fillStyle = `rgb(${Math.round(52 + shade * 58)},${Math.round(68 + shade * 62)},${Math.round(36 + shade * 28)})`;
+      ctx.beginPath();
+      ctx.ellipse(lr * 0.55, 0, lr, lr * 0.42, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.anisotropy = maxAnisotropy;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Procedural alpha-cutout wild coastal beach grass tuft & seed heads (256x256)
+ */
+export function createGrassTuftTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const S = 256;
+  const [c, ctx] = makeCanvas(S, S);
+  ctx.clearRect(0, 0, S, S);
+
+  for (let i = 0; i < 34; i++) {
+    const bx = 42 + hash2(i, 1.2) * 172;
+    const h = 85 + hash2(i, 4.5) * 155;
+    const bend = (hash2(i, 7.8) - 0.5) * 95 + (bx - 128) * 0.38;
+    const dry = hash2(i, 11.4);
+
+    const r = Math.round(THREE.MathUtils.lerp(56, 134, dry));
+    const g = Math.round(THREE.MathUtils.lerp(76, 122, dry));
+    const b = Math.round(THREE.MathUtils.lerp(36, 62, dry));
+
+    const grad = ctx.createLinearGradient(bx, 254, bx + bend, 254 - h);
+    grad.addColorStop(0, `rgb(${Math.round(r * 0.72)},${Math.round(g * 0.72)},${Math.round(b * 0.72)})`);
+    grad.addColorStop(0.6, `rgb(${r},${g},${b})`);
+    grad.addColorStop(1, `rgb(${Math.min(225, r + 32)},${Math.min(225, g + 28)},${Math.min(205, b + 16)})`);
+
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = 3.2 + hash2(i, 2.9) * 3.4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(bx, 256);
+    ctx.quadraticCurveTo(bx + bend * 0.32, 254 - h * 0.55, bx + bend, 254 - h);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.anisotropy = maxAnisotropy;
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
