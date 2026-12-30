@@ -1288,7 +1288,7 @@ roughnessFactor = clamp(roughnessFactor - rip * 0.03, 0.04, 1.0);`
         const sz = 24 + h(4) * 26;
         const safeDist = ROAD_HALF_WIDTH + sx * 1.2 + 12 + h(1) * 18;
         const pos = s.pos.clone().addScaledVector(s.right, safeDist);
-        dummy.position.set(pos.x, pos.y + sy * 0.22 - 6, pos.z);
+        dummy.position.set(pos.x, pos.y + sy * 0.08 - 12, pos.z);
         dummy.rotation.set((h(5) - 0.5) * 0.14, h(6) * Math.PI * 2, (h(7) - 0.5) * 0.14);
         dummy.scale.set(sx, sy, sz);
         dummy.updateMatrix();

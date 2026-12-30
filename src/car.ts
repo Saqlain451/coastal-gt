@@ -411,10 +411,11 @@ export class GTCoupe {
       normalMap: skinNormal,
       normalScale: new THREE.Vector2(0.85, 0.85),
       roughnessMap: skinSpec,
-      roughness: 0.72,
+      color: 0xe6cbb8, // warm natural skin balance under cool Storm HDRI (no pale/grey tint!)
+      roughness: 0.78,
       metalness: 0.0,
-      clearcoat: 0.08,
-      clearcoatRoughness: 0.65,
+      clearcoat: 0.05,
+      clearcoatRoughness: 0.7,
     });
 
     const fabricPBR = createFabricTextures(4);
@@ -426,47 +427,65 @@ export class GTCoupe {
       roughness: 1.0,
       metalness: 0.04,
     });
-    const gloveMat = new THREE.MeshStandardMaterial({
-      color: 0x1b1d21,
-      roughness: 0.62,
-      metalness: 0.06,
-    });
-    const shadesMat = new THREE.MeshPhysicalMaterial({
-      color: 0x0c1118,
-      metalness: 0.92,
-      roughness: 0.06,
+    const helmetShellMat = new THREE.MeshPhysicalMaterial({
+      color: 0x16191e, // sleek matte-satin carbon-charcoal GT racing helmet
+      metalness: 0.45,
+      roughness: 0.24,
       clearcoat: 1.0,
-      envMapIntensity: 1.9,
+      clearcoatRoughness: 0.08,
+      envMapIntensity: 1.65,
     });
-    const accentMat = new THREE.MeshStandardMaterial({ color: 0xb8241d, roughness: 0.52 });
+    const visorMat = new THREE.MeshPhysicalMaterial({
+      color: 0x0b1118, // dark smoked iridium visor
+      metalness: 0.92,
+      roughness: 0.04,
+      clearcoat: 1.0,
+      transparent: true,
+      opacity: 0.88,
+      envMapIntensity: 2.0,
+    });
+    const gloveMat = new THREE.MeshStandardMaterial({
+      color: 0x1a1c20,
+      roughness: 0.58,
+      metalness: 0.08,
+    });
+    const accentMat = new THREE.MeshStandardMaterial({ color: 0xc21e1a, roughness: 0.35, metalness: 0.2 });
 
-    // Positioned strictly INSIDE the Ferrari 458 Spider seat — zero limbs below the car floor!
-    this.driverGroup.position.set(-0.346, 0.14, 0.18);
+    // Positioned cleanly inside the Ferrari 458 Spider bucket seat — snug against headrest, zero under-floor limbs!
+    this.driverGroup.position.set(-0.346, 0.11, 0.14);
     this.driverTorso.position.set(0, 0.0, 0);
     this.driverGroup.add(this.driverTorso);
 
-    // Tailored dark charcoal GT racing jacket torso & shoulders resting inside bucket seat bolsters
-    const chest = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 0.22, 8, 16), jacketMat);
-    chest.scale.set(1.22, 1.0, 0.74);
-    chest.position.set(0, 0.14, 0.04);
+    // Tailored GT racing suit torso & broad shoulders tucked naturally inside seat bolsters
+    const chest = new THREE.Mesh(new THREE.CapsuleGeometry(0.145, 0.24, 8, 16), jacketMat);
+    chest.scale.set(1.25, 1.0, 0.82);
+    chest.position.set(0, 0.15, 0.05);
     chest.rotation.x = 0.26;
     chest.castShadow = true;
     this.driverTorso.add(chest);
 
-    const shoulders = new THREE.Mesh(new THREE.CapsuleGeometry(0.082, 0.22, 6, 14), jacketMat);
+    const shoulders = new THREE.Mesh(new THREE.CapsuleGeometry(0.088, 0.22, 6, 14), jacketMat);
     shoulders.rotation.z = Math.PI / 2;
-    shoulders.position.set(0, 0.26, 0.06);
+    shoulders.position.set(0, 0.275, 0.06);
     shoulders.castShadow = true;
     this.driverTorso.add(shoulders);
 
-    // Subtle Rosso Corsa racing collar piping
-    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.066, 0.012, 8, 16), accentMat);
-    collar.rotation.x = Math.PI / 2 + 0.22;
-    collar.position.set(0, 0.305, 0.03);
+    // Racing suit shoulder straps (Rosso Corsa harnesses)
+    for (const sx of [-0.085, 0.085]) {
+      const strap = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.24, 0.025), accentMat);
+      strap.position.set(sx, 0.24, -0.045);
+      strap.rotation.x = 0.28;
+      this.driverTorso.add(strap);
+    }
+
+    // Subtle Rosso Corsa racing neck collar
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.068, 0.015, 8, 16), accentMat);
+    collar.rotation.x = Math.PI / 2 + 0.2;
+    collar.position.set(0, 0.315, 0.03);
     this.driverTorso.add(collar);
 
-    // Head pivot (loads photoscanned real human head LeePerrySmith.glb!)
-    this.driverHead.position.set(0, 0.42, 0.02);
+    // Head pivot — real photoscanned face inside a sleek GT3 carbon helmet w/ smoked visor & racing stripe!
+    this.driverHead.position.set(0, 0.405, 0.02);
     this.driverTorso.add(this.driverHead);
 
     const gltfLoader = new GLTFLoader();
@@ -477,44 +496,84 @@ export class GTCoupe {
         headMesh.material = headMat;
         headMesh.castShadow = true;
         headMesh.receiveShadow = true;
-        // Real adult human head scale (~0.24 m tall), rotated to face straight forward (-Z)
-        headMesh.scale.setScalar(0.044);
+        // Exact real adult head scale facing forward (-Z)
+        headMesh.scale.setScalar(0.035);
         headMesh.rotation.y = Math.PI;
-        headMesh.position.set(0, 0.02, 0.02);
+        headMesh.position.set(0, 0.025, 0.005);
         this.driverHead.add(headMesh);
 
-        // Sleek dark sport sunglasses resting naturally across nose bridge (facing -Z)
-        for (const side of [-1, 1]) {
-          const lens = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.028, 0.014), shadesMat);
-          lens.position.set(side * 0.03, 0.042, -0.088);
-          this.driverHead.add(lens);
-        }
-        const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.006, 0.01), shadesMat);
-        bridge.position.set(0, 0.046, -0.09);
-        this.driverHead.add(bridge);
+        // Authentic open-face carbon GT racing helmet wrapping crown, back, and sides snugly
+        const helmetCrown = new THREE.Mesh(
+          new THREE.SphereGeometry(0.118, 24, 18, 0, Math.PI * 2, 0, Math.PI * 0.68),
+          helmetShellMat
+        );
+        helmetCrown.scale.set(0.96, 1.06, 1.12);
+        helmetCrown.position.set(0, 0.036, 0.018);
+        helmetCrown.rotation.x = 0.22;
+        helmetCrown.castShadow = true;
+        this.driverHead.add(helmetCrown);
+
+        // Back-of-head & side cheek helmet shell (eliminates bare white back-of-head completely!)
+        const helmetBack = new THREE.Mesh(
+          new THREE.SphereGeometry(0.116, 20, 14, Math.PI * 0.12, Math.PI * 0.76, Math.PI * 0.25, Math.PI * 0.56),
+          helmetShellMat
+        );
+        helmetBack.scale.set(0.96, 1.02, 1.1);
+        helmetBack.position.set(0, 0.026, 0.022);
+        helmetBack.rotation.y = -Math.PI / 2;
+        this.driverHead.add(helmetBack);
+
+        // Iconic Rosso Corsa center helmet stripe
+        const stripe = new THREE.Mesh(
+          new THREE.TorusGeometry(0.12, 0.011, 8, 24, Math.PI * 0.85),
+          accentMat
+        );
+        stripe.rotation.y = Math.PI / 2;
+        stripe.rotation.z = Math.PI * 0.08;
+        stripe.scale.set(1.09, 1.02, 1.0);
+        stripe.position.set(0, 0.038, 0.02);
+        this.driverHead.add(stripe);
+
+        // Dark smoked curved racing visor spanning straight across the real eyes!
+        const visor = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.116, 0.114, 0.068, 20, 1, true, Math.PI * 0.68, Math.PI * 0.64),
+          visorMat
+        );
+        visor.position.set(0, 0.055, -0.008);
+        this.driverHead.add(visor);
       },
       undefined,
       (err) => console.warn('Could not load LeePerrySmith.glb:', err)
     );
 
-    // Tailored jacket arms + leather driving gloves reaching cleanly forward onto the Ferrari steering wheel!
+    // Continuous connected arms (shoulder ball -> upper arm -> rounded elbow -> forearm -> glove on wheel!)
     const buildArm = (side: -1 | 1, pivot: THREE.Group) => {
-      pivot.position.set(side * 0.165, 0.245, 0.04);
-      const upper = new THREE.Mesh(new THREE.CapsuleGeometry(0.044, 0.20, 6, 12), jacketMat);
-      upper.position.set(side * 0.018, -0.055, -0.14);
-      upper.rotation.x = Math.PI / 2 - 0.3;
-      upper.castShadow = true;
-      pivot.add(upper);
+      pivot.position.set(side * 0.165, 0.255, 0.05);
 
-      const forearm = new THREE.Mesh(new THREE.CapsuleGeometry(0.036, 0.21, 6, 12), jacketMat);
-      forearm.position.set(-side * 0.01, -0.03, -0.34);
-      forearm.rotation.x = Math.PI / 2 + 0.14;
-      forearm.rotation.z = side * 0.18;
-      pivot.add(forearm);
+      const shoulderPt = new THREE.Vector3(0, 0, 0);
+      const elbowPt = new THREE.Vector3(side * 0.045, -0.105, -0.185);
+      const handPt = new THREE.Vector3(-side * 0.02, 0.015, -0.44);
 
-      const glove = new THREE.Mesh(new THREE.SphereGeometry(0.038, 12, 10), gloveMat);
+      const addLimbSegment = (a: THREE.Vector3, b: THREE.Vector3, rA: number, rB: number, mat: THREE.Material) => {
+        const dir = new THREE.Vector3().subVectors(b, a);
+        const len = dir.length();
+        const cyl = new THREE.Mesh(new THREE.CylinderGeometry(rB, rA, len, 12), mat);
+        cyl.position.copy(a).addScaledVector(dir, 0.5);
+        cyl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+        cyl.castShadow = true;
+        pivot.add(cyl);
+      };
+
+      // Smooth seamless shoulder, elbow & wrist joint spheres — ZERO gaps or detached bars!
+      addLimbSegment(shoulderPt, elbowPt, 0.046, 0.04, jacketMat);
+      const elbowJoint = new THREE.Mesh(new THREE.SphereGeometry(0.042, 12, 10), jacketMat);
+      elbowJoint.position.copy(elbowPt);
+      pivot.add(elbowJoint);
+      addLimbSegment(elbowPt, handPt, 0.04, 0.032, jacketMat);
+
+      const glove = new THREE.Mesh(new THREE.SphereGeometry(0.036, 12, 10), gloveMat);
       glove.scale.set(0.95, 0.85, 1.15);
-      glove.position.set(-side * 0.025, -0.01, -0.47);
+      glove.position.copy(handPt);
       pivot.add(glove);
 
       this.driverTorso.add(pivot);
