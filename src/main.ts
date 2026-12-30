@@ -306,6 +306,10 @@ const _tmpAnchor = new THREE.Vector3();
 const _tmpFwd = new THREE.Vector3();
 const _tmpUp = new THREE.Vector3();
 const _tmpRight = new THREE.Vector3();
+const _cockpitLook = new THREE.Vector3();
+let cockpitSwayX = 0;
+let cockpitSwayZ = 0;
+let lastCamMode: CameraMode = 'chase';
 
 // Input state
 const keys = new Set<string>();
@@ -563,23 +567,38 @@ function updateCamera(tel: CarTelemetry, dt: number, timeSec: number): void {
     camera.position.copy(camPos);
     camera.lookAt(camLook);
   } else if (cameraMode === 'cockpit') {
-    car.cockpitAnchor.getWorldPosition(_tmpAnchor);
-    // Gentle, well-damped G-force head sway (no sharp jitter!)
-    _tmpAnchor.addScaledVector(_tmpRight, THREE.MathUtils.clamp(-tel.gLat * 0.018, -0.025, 0.025));
-    _tmpAnchor.addScaledVector(_tmpFwd, THREE.MathUtils.clamp(-tel.gLong * 0.014, -0.02, 0.02));
+    // Compute anchor directly from THIS frame's exact interpolated pose (zero 1-frame stale matrixWorld jitter!)
+    _tmpAnchor.copy(car.cockpitAnchor.position).applyQuaternion(tel.quaternion).add(tel.position);
+    // Smooth, subtly damped G-force head sway (no sharp spikes or buzzing)
+    const swayAlpha = 1 - Math.exp(-7.5 * dt);
+    const targetSwayX = THREE.MathUtils.clamp(-tel.gLat * 0.014, -0.022, 0.022);
+    const targetSwayZ = THREE.MathUtils.clamp(-tel.gLong * 0.010, -0.016, 0.016);
+    cockpitSwayX = THREE.MathUtils.lerp(cockpitSwayX, targetSwayX, swayAlpha);
+    cockpitSwayZ = THREE.MathUtils.lerp(cockpitSwayZ, targetSwayZ, swayAlpha);
+    _tmpAnchor.addScaledVector(_tmpRight, cockpitSwayX);
+    _tmpAnchor.addScaledVector(_tmpFwd, cockpitSwayZ);
     camera.position.copy(_tmpAnchor);
-    camera.lookAt(
-      _tmpAnchor.clone().addScaledVector(_tmpFwd, 30).addScaledVector(_tmpUp, 0.35)
-    );
+
+    // Lightly stabilize cockpit horizon vertical pitch against tiny road micro-bumps
+    const targetLookDir = _tmpFwd.clone().multiplyScalar(30).addScaledVector(_tmpUp, 0.35);
+    if (lastCamMode !== 'cockpit') {
+      _cockpitLook.copy(targetLookDir);
+    } else {
+      _cockpitLook.lerp(targetLookDir, 1 - Math.exp(-22.0 * dt));
+    }
+    camera.lookAt(_tmpAnchor.x + _cockpitLook.x, _tmpAnchor.y + _cockpitLook.y, _tmpAnchor.z + _cockpitLook.z);
   } else if (cameraMode === 'hood') {
-    car.hoodAnchor.getWorldPosition(_tmpAnchor);
+    // Same-frame exact pose (fixes 1-frame matrixWorld vibration on hood view too)
+    _tmpAnchor.copy(car.hoodAnchor.position).applyQuaternion(tel.quaternion).add(tel.position);
     camera.position.copy(_tmpAnchor);
     camera.lookAt(_tmpAnchor.clone().addScaledVector(_tmpFwd, 34).addScaledVector(_tmpUp, -0.8));
   } else {
-    car.bumperAnchor.getWorldPosition(_tmpAnchor);
+    // Same-frame exact pose (fixes 1-frame matrixWorld vibration on bumper view too)
+    _tmpAnchor.copy(car.bumperAnchor.position).applyQuaternion(tel.quaternion).add(tel.position);
     camera.position.copy(_tmpAnchor);
     camera.lookAt(_tmpAnchor.clone().addScaledVector(_tmpFwd, 36).addScaledVector(_tmpUp, 0.25));
   }
+  lastCamMode = cameraMode;
 }
 
 function updateHUD(tel: CarTelemetry, dt: number): void {
