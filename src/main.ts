@@ -690,6 +690,10 @@ physics.init(world.traffic).then(() => {
       if (tel.impactStrength > 0.12) {
         audio.playImpact(tel.impactStrength);
       }
+      const exPop = car.consumeExhaustPop();
+      if (exPop > 0) {
+        audio.playExhaustPop(exPop);
+      }
     }
 
     fpsFrames++;

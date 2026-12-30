@@ -293,4 +293,52 @@ export class CarAudio {
     osc.start(now);
     osc.stop(now + 0.2);
   }
+
+  /** Real-world exhaust crackle / backfire pop synced to tailpipe combustion flames. */
+  public playExhaustPop(intensity = 0.8): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const s = Math.max(0.25, Math.min(1.3, intensity));
+    const now = this.ctx.currentTime;
+
+    // 1. Sharp ignition-cut low-mid exhaust bark ("BRAP!")
+    const len = Math.floor(this.ctx.sampleRate * 0.085);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.9);
+    }
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = buf;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(340 + Math.random() * 280, now);
+    filter.Q.value = 1.1;
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.28 * s, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+
+    noise.connect(filter).connect(g);
+    g.connect(this.masterGain);
+    if (this.reverbSend) g.connect(this.reverbSend);
+    noise.start(now);
+
+    // 2. Deep chesty tailpipe pressure thump
+    const thump = this.ctx.createOscillator();
+    thump.type = 'sawtooth';
+    thump.frequency.setValueAtTime(98 + Math.random() * 26, now);
+    thump.frequency.exponentialRampToValueAtTime(36, now + 0.09);
+    const tg = this.ctx.createGain();
+    tg.gain.setValueAtTime(0.16 * s, now);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    const tlp = this.ctx.createBiquadFilter();
+    tlp.type = 'lowpass';
+    tlp.frequency.value = 220;
+    thump.connect(tlp).connect(tg);
+    tg.connect(this.masterGain);
+    if (this.reverbSend) tg.connect(this.reverbSend);
+    thump.start(now);
+    thump.stop(now + 0.11);
+  }
 }

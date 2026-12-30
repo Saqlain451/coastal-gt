@@ -11,6 +11,40 @@ interface SmokeParticle {
   maxLife: number;
 }
 
+interface VaporParticle {
+  sprite: THREE.Sprite;
+  vel: THREE.Vector3;
+  life: number;
+  maxLife: number;
+  startScale: number;
+  endScale: number;
+  baseOpacity: number;
+}
+
+interface ArmRig {
+  side: -1 | 1;
+  shoulderLocal: THREE.Vector3;
+  upperMesh: THREE.Mesh;
+  elbowJoint: THREE.Mesh;
+  forearmMesh: THREE.Mesh;
+  wristJoint: THREE.Mesh;
+  handGroup: THREE.Group;
+  upperLen: number;
+  forearmLen: number;
+}
+
+interface ExhaustTipRig {
+  localPos: THREE.Vector3;
+  outerFlame: THREE.Mesh;
+  innerFlame: THREE.Mesh;
+  outerMat: THREE.ShaderMaterial;
+  innerMat: THREE.ShaderMaterial;
+  heatRingMat: THREE.MeshStandardMaterial;
+  flameLife: number;
+  flameMaxLife: number;
+  flameScale: number;
+}
+
 interface SplashDrop {
   sprite: THREE.Sprite;
   vel: THREE.Vector3;
@@ -91,10 +125,20 @@ export class GTCoupe {
   private readonly headSpotL: THREE.SpotLight;
   private readonly headSpotR: THREE.SpotLight;
   private readonly beamCones: THREE.Mesh[] = [];
-  private readonly backfireSprites: THREE.Sprite[] = [];
-  private backfireTimer = 0;
+
+  // Real-world Ferrari 458 triple-center exhaust system
+  private readonly exhaustRigs: ExhaustTipRig[] = [];
+  private readonly exhaustLight: THREE.PointLight;
+  private readonly vaporPool: VaporParticle[] = [];
+  private vaporCursor = 0;
+  private vaporTimer = 0;
+  private exhaustHeat = 0;
+  private exhaustPopTimers: number[] = [];
+  private pendingAudioPop = 0;
+  private revLimiterPopCooldown = 0;
   private lastSeenShift = -10;
   private prevThrottle = 0;
+  private carModelOffsetY = -0.4;
 
   // Live Ferrari 458 Cockpit Instrument Cluster (Tach + Left TFT + Right TFT)
   private readonly cockpitClusterGroup = new THREE.Group();
@@ -115,12 +159,21 @@ export class GTCoupe {
   private readonly smokePool: SmokeParticle[] = [];
   private smokeCursor = 0;
 
-  // Photoscanned real human driver (`LeePerrySmith.glb` w/ real skin PBR maps + tailored racing jacket)
+  // Photoscanned real human driver (`LeePerrySmith.glb` w/ real skin PBR maps + carbon GT3 helmet + live steering IK)
   private readonly driverGroup = new THREE.Group();
   private readonly driverTorso = new THREE.Group();
   private readonly driverHead = new THREE.Group();
-  private readonly driverLeftArm = new THREE.Group();
-  private readonly driverRightArm = new THREE.Group();
+  private armRigs: ArmRig[] = [];
+  private readonly gripLeftLocal = new THREE.Vector3(-0.168, 0.012, 0.012);
+  private readonly gripRightLocal = new THREE.Vector3(0.168, 0.012, 0.012);
+  private readonly _ikTmp1 = new THREE.Vector3();
+  private readonly _ikTmp2 = new THREE.Vector3();
+  private readonly _ikTmp3 = new THREE.Vector3();
+  private readonly _ikTmp4 = new THREE.Vector3();
+  private readonly _ikTmp5 = new THREE.Vector3();
+  private readonly _ikUp = new THREE.Vector3(0, 1, 0);
+  private readonly _ikQuatInv = new THREE.Quaternion();
+  private readonly _ikBasis = new THREE.Matrix4();
 
   // Gravity-arcing water splash plumes & expanding puddle wake rings
   private readonly splashPool: SplashDrop[] = [];
@@ -246,23 +299,145 @@ export class GTCoupe {
       this.beamCones.push(cone);
     }
 
-    // Exhaust backfire amber flame flashes behind triple center Ferrari 458 exhaust tips
-    const flameTex = createSoftSmokeTexture();
-    for (const ex of [-0.09, 0.0, 0.09]) {
-      const fMat = new THREE.SpriteMaterial({
-        map: flameTex,
-        color: 0xff8c2a,
+    // === REAL-WORLD FERRARI 458 TRIPLE-CENTER EXHAUST SYSTEM ===
+    // Exact bore centers measured directly inside the 3 chrome tailpipe tips of ferrari.glb!
+    const exhaustCoords: THREE.Vector3[] = [
+      new THREE.Vector3(-0.088, -0.005, 2.248),
+      new THREE.Vector3(0.0, -0.005, 2.262),
+      new THREE.Vector3(0.088, -0.005, 2.248),
+    ];
+
+    const makeFlameShader = (coreColor: THREE.Color, tipColor: THREE.Color, isCore: boolean) =>
+      new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        uniforms: {
+          uIntensity: { value: 0.0 },
+          uTime: { value: 0.0 },
+          uCoreColor: { value: coreColor },
+          uTipColor: { value: tipColor },
+          uSeed: { value: Math.random() * 10.0 },
+        },
+        vertexShader: /* glsl */ `
+          uniform float uTime;
+          uniform float uSeed;
+          varying vec2 vUv;
+          varying vec3 vNorm;
+          varying vec3 vView;
+          void main() {
+            vUv = uv;
+            vec3 pos = position;
+            float tipMask = smoothstep(0.0, 1.0, uv.y);
+            float flick = sin(uTime * 68.0 + uSeed + uv.y * 9.0) * 0.012 + cos(uTime * 43.0 + uv.y * 14.0) * 0.008;
+            pos.x += flick * tipMask;
+            pos.y += cos(uTime * 57.0 + uSeed * 1.3 + uv.y * 7.0) * 0.01 * tipMask;
+            vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+            vNorm = normalize(normalMatrix * normal);
+            vView = normalize(-mv.xyz);
+            gl_Position = projectionMatrix * mv;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uIntensity;
+          uniform float uTime;
+          uniform vec3 uCoreColor;
+          uniform vec3 uTipColor;
+          uniform float uSeed;
+          varying vec2 vUv;
+          varying vec3 vNorm;
+          varying vec3 vView;
+          void main() {
+            float axial = 1.0 - smoothstep(0.0, 1.0, vUv.y);
+            float baseFade = smoothstep(0.0, 0.14, vUv.y);
+            float flicker = 0.72 + 0.28 * sin(uTime * 82.0 + vUv.y * 16.0 + uSeed);
+            float fresnel = pow(abs(dot(vNorm, vView)), ${isCore ? '0.9' : '1.35'});
+            float alpha = pow(axial, ${isCore ? '1.3' : '1.05'}) * baseFade * fresnel * flicker * uIntensity;
+            vec3 col = mix(uTipColor, uCoreColor, pow(axial, 1.2));
+            gl_FragColor = vec4(col * (${isCore ? '3.4' : '2.6'}), alpha);
+          }
+        `,
+      });
+
+    // Build flame cones pointing straight rearward (+Z), origin right inside the tailpipe bores
+    const outerConeGeo = new THREE.ConeGeometry(0.048, 0.54, 16, 6, true);
+    outerConeGeo.rotateX(Math.PI / 2); // tip points to +Z
+    outerConeGeo.translate(0, 0, 0.27);
+
+    const innerConeGeo = new THREE.ConeGeometry(0.024, 0.29, 14, 4, true);
+    innerConeGeo.rotateX(Math.PI / 2);
+    innerConeGeo.translate(0, 0, 0.145);
+
+    const heatBarrelGeo = new THREE.CylinderGeometry(0.028, 0.026, 0.08, 18, 1, true);
+    heatBarrelGeo.rotateX(Math.PI / 2);
+
+    for (let i = 0; i < exhaustCoords.length; i++) {
+      const tipPos = exhaustCoords[i];
+      const heatRingMat = new THREE.MeshStandardMaterial({
+        color: 0x161414,
+        metalness: 0.72,
+        roughness: 0.5,
+        emissive: 0xff420c,
+        emissiveIntensity: 0.0,
+        side: THREE.DoubleSide,
+      });
+      const barrel = new THREE.Mesh(heatBarrelGeo, heatRingMat);
+      barrel.position.set(tipPos.x, tipPos.y, tipPos.z - 0.042);
+      this.bodyGroup.add(barrel);
+
+      const outerMat = makeFlameShader(new THREE.Color(0xfff0a0), new THREE.Color(0xff520c), false);
+      const outerFlame = new THREE.Mesh(outerConeGeo, outerMat);
+      outerFlame.position.copy(tipPos);
+      outerFlame.visible = false;
+      this.bodyGroup.add(outerFlame);
+
+      const innerMat = makeFlameShader(new THREE.Color(0xeef8ff), new THREE.Color(0x4ea8ff), true);
+      const innerFlame = new THREE.Mesh(innerConeGeo, innerMat);
+      innerFlame.position.copy(tipPos);
+      innerFlame.visible = false;
+      this.bodyGroup.add(innerFlame);
+
+      this.exhaustRigs.push({
+        localPos: tipPos.clone(),
+        outerFlame,
+        innerFlame,
+        outerMat,
+        innerMat,
+        heatRingMat,
+        flameLife: 0,
+        flameMaxLife: 0.16,
+        flameScale: 1,
+      });
+    }
+
+    // Momentary warm rear-diffuser light illuminating the chrome pipes & wet asphalt on backfires!
+    this.exhaustLight = new THREE.PointLight(0xff8428, 0, 7.5, 1.8);
+    this.exhaustLight.position.set(0, 0.04, 2.48);
+    this.bodyGroup.add(this.exhaustLight);
+
+    // Continuous world-space exhaust vapor / condensation plume & soot burst pool
+    const vaporTex = createSoftSmokeTexture();
+    for (let i = 0; i < 72; i++) {
+      const vMat = new THREE.SpriteMaterial({
+        map: vaporTex,
+        color: 0xdbe4ec,
         transparent: true,
         opacity: 0,
-        blending: THREE.AdditiveBlending,
         depthWrite: false,
       });
-      const fs = new THREE.Sprite(fMat);
-      fs.position.set(ex, -0.02, 2.34);
-      fs.scale.setScalar(0.26);
-      fs.visible = false;
-      this.bodyGroup.add(fs);
-      this.backfireSprites.push(fs);
+      const sprite = new THREE.Sprite(vMat);
+      sprite.visible = false;
+      this.smokeGroup.add(sprite);
+      this.vaporPool.push({
+        sprite,
+        vel: new THREE.Vector3(),
+        life: 0,
+        maxLife: 0.9,
+        startScale: 0.12,
+        endScale: 0.55,
+        baseOpacity: 0.25,
+      });
     }
 
     // === LIVE ANIMATED FERRARI 458 COCKPIT INSTRUMENT CLUSTER ===
@@ -449,10 +624,11 @@ export class GTCoupe {
       roughness: 0.58,
       metalness: 0.08,
     });
-    const accentMat = new THREE.MeshStandardMaterial({ color: 0xc21e1a, roughness: 0.35, metalness: 0.2 });
+    const accentMat = new THREE.MeshStandardMaterial({ color: 0x941e1a, roughness: 0.82, metalness: 0.04 });
+    const buckleMat = new THREE.MeshStandardMaterial({ color: 0x9aa0a8, roughness: 0.28, metalness: 0.88 });
 
-    // Positioned cleanly inside the Ferrari 458 Spider bucket seat — snug against headrest, zero under-floor limbs!
-    this.driverGroup.position.set(-0.346, 0.11, 0.14);
+    // Positioned cleanly inside the Ferrari 458 Spider bucket seat — close enough for natural bent elbows!
+    this.driverGroup.position.set(-0.346, 0.105, 0.12);
     this.driverTorso.position.set(0, 0.0, 0);
     this.driverGroup.add(this.driverTorso);
 
@@ -470,21 +646,34 @@ export class GTCoupe {
     shoulders.castShadow = true;
     this.driverTorso.add(shoulders);
 
-    // Racing suit shoulder straps (Rosso Corsa harnesses)
-    for (const sx of [-0.085, 0.085]) {
-      const strap = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.24, 0.025), accentMat);
-      strap.position.set(sx, 0.24, -0.045);
-      strap.rotation.x = 0.28;
+    // Flush contoured 4-point woven Nomex shoulder harnesses hugging the curved chest & shoulders!
+    for (const sx of [-0.082, 0.082]) {
+      const strapCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(sx * 1.05, 0.265, 0.135), // anchored behind seat headrest pass-through
+        new THREE.Vector3(sx * 1.02, 0.352, 0.042), // flush over top of shoulder
+        new THREE.Vector3(sx * 0.94, 0.275, -0.044), // hugs upper collarbone
+        new THREE.Vector3(sx * 0.86, 0.165, -0.068), // follows chest curve snugly
+        new THREE.Vector3(sx * 0.72, 0.065, -0.058), // tucks down to lap belt buckle
+      ]);
+      const strapGeo = new THREE.TubeGeometry(strapCurve, 18, 0.015, 8, false);
+      const strap = new THREE.Mesh(strapGeo, accentMat);
+      strap.scale.set(1.5, 1.0, 0.42);
+      strap.castShadow = true;
       this.driverTorso.add(strap);
+
+      const buckle = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.022, 0.012), buckleMat);
+      buckle.position.set(sx * 0.94, 0.22, -0.065);
+      buckle.rotation.x = 0.22;
+      this.driverTorso.add(buckle);
     }
 
-    // Subtle Rosso Corsa racing neck collar
+    // Subtle matte crimson racing collar
     const collar = new THREE.Mesh(new THREE.TorusGeometry(0.068, 0.015, 8, 16), accentMat);
-    collar.rotation.x = Math.PI / 2 + 0.2;
-    collar.position.set(0, 0.315, 0.03);
+    collar.rotation.x = Math.PI / 2 + 0.22;
+    collar.position.set(0, 0.315, 0.035);
     this.driverTorso.add(collar);
 
-    // Head pivot — real photoscanned face inside a sleek GT3 carbon helmet w/ smoked visor & racing stripe!
+    // Head pivot — real photoscanned face inside a sleek concentric carbon GT3 full-face helmet!
     this.driverHead.position.set(0, 0.405, 0.02);
     this.driverTorso.add(this.driverHead);
 
@@ -496,92 +685,258 @@ export class GTCoupe {
         headMesh.material = headMat;
         headMesh.castShadow = true;
         headMesh.receiveShadow = true;
-        // Exact real adult head scale facing forward (-Z)
-        headMesh.scale.setScalar(0.035);
+        // Exact real adult head scale facing forward (-Z), seated cleanly inside helmet shell
+        headMesh.scale.setScalar(0.033);
         headMesh.rotation.y = Math.PI;
-        headMesh.position.set(0, 0.025, 0.005);
+        headMesh.position.set(0, 0.026, 0.008);
         this.driverHead.add(headMesh);
 
-        // Authentic open-face carbon GT racing helmet wrapping crown, back, and sides snugly
+        // Unified concentric GT3 helmet group (same scale & center for shell, stripe, and smoked visor!)
+        const helmetGroup = new THREE.Group();
+        helmetGroup.position.set(0, 0.034, 0.014);
+        helmetGroup.rotation.x = 0.12;
+        helmetGroup.scale.set(0.98, 1.07, 1.13);
+        this.driverHead.add(helmetGroup);
+
+        // Upper dome (full 360°)
         const helmetCrown = new THREE.Mesh(
-          new THREE.SphereGeometry(0.118, 24, 18, 0, Math.PI * 2, 0, Math.PI * 0.68),
+          new THREE.SphereGeometry(0.118, 28, 16, 0, Math.PI * 2, 0, Math.PI * 0.42),
           helmetShellMat
         );
-        helmetCrown.scale.set(0.96, 1.06, 1.12);
-        helmetCrown.position.set(0, 0.036, 0.018);
-        helmetCrown.rotation.x = 0.22;
         helmetCrown.castShadow = true;
-        this.driverHead.add(helmetCrown);
+        helmetGroup.add(helmetCrown);
 
-        // Back-of-head & side cheek helmet shell (eliminates bare white back-of-head completely!)
-        const helmetBack = new THREE.Mesh(
-          new THREE.SphereGeometry(0.116, 20, 14, Math.PI * 0.12, Math.PI * 0.76, Math.PI * 0.25, Math.PI * 0.56),
+        // Sides & rear shell (wraps around ears & skull, leaves crisp front visor aperture open!)
+        const helmetSides = new THREE.Mesh(
+          new THREE.SphereGeometry(0.118, 28, 18, Math.PI * 1.76, Math.PI * 1.48, Math.PI * 0.34, Math.PI * 0.56),
           helmetShellMat
         );
-        helmetBack.scale.set(0.96, 1.02, 1.1);
-        helmetBack.position.set(0, 0.026, 0.022);
-        helmetBack.rotation.y = -Math.PI / 2;
-        this.driverHead.add(helmetBack);
+        helmetSides.castShadow = true;
+        helmetGroup.add(helmetSides);
 
-        // Iconic Rosso Corsa center helmet stripe
-        const stripe = new THREE.Mesh(
-          new THREE.TorusGeometry(0.12, 0.011, 8, 24, Math.PI * 0.85),
-          accentMat
+        // Full-face lower chin bar spanning front jaw cleanly
+        const chinBar = new THREE.Mesh(
+          new THREE.SphereGeometry(0.118, 20, 10, Math.PI * 1.24, Math.PI * 0.52, Math.PI * 0.62, Math.PI * 0.24),
+          helmetShellMat
         );
-        stripe.rotation.y = Math.PI / 2;
-        stripe.rotation.z = Math.PI * 0.08;
-        stripe.scale.set(1.09, 1.02, 1.0);
-        stripe.position.set(0, 0.038, 0.02);
-        this.driverHead.add(stripe);
+        chinBar.castShadow = true;
+        helmetGroup.add(chinBar);
 
-        // Dark smoked curved racing visor spanning straight across the real eyes!
+        // Dark recessed interior liner behind chin bar so nothing leaks through cheek gap
+        const visorLiner = new THREE.Mesh(
+          new THREE.SphereGeometry(0.114, 24, 16),
+          new THREE.MeshBasicMaterial({ color: 0x090b0f, side: THREE.BackSide })
+        );
+        helmetGroup.add(visorLiner);
+
+        // Sleek concentric smoked iridium visor hugging the curved eye port (zero snout protrusion!)
         const visor = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.116, 0.114, 0.068, 20, 1, true, Math.PI * 0.68, Math.PI * 0.64),
+          new THREE.SphereGeometry(0.1205, 24, 12, Math.PI * 1.22, Math.PI * 0.56, Math.PI * 0.36, Math.PI * 0.28),
           visorMat
         );
-        visor.position.set(0, 0.055, -0.008);
-        this.driverHead.add(visor);
+        helmetGroup.add(visor);
+
+        // Matte Rosso Corsa racing center stripe following exact helmet dome curvature
+        const stripe = new THREE.Mesh(
+          new THREE.SphereGeometry(0.120, 10, 20, Math.PI * 0.45, Math.PI * 0.1, 0, Math.PI * 0.88),
+          accentMat
+        );
+        stripe.rotation.y = Math.PI;
+        helmetGroup.add(stripe);
+
+        // Anodized temple visor pivot buttons
+        const pivotGeo = new THREE.CylinderGeometry(0.011, 0.011, 0.012, 12);
+        pivotGeo.rotateZ(Math.PI / 2);
+        for (const sx of [-1, 1]) {
+          const btn = new THREE.Mesh(pivotGeo, buckleMat);
+          btn.position.set(sx * 0.113, 0.008, -0.022);
+          helmetGroup.add(btn);
+        }
       },
       undefined,
       (err) => console.warn('Could not load LeePerrySmith.glb:', err)
     );
 
-    // Continuous connected arms (shoulder ball -> upper arm -> rounded elbow -> forearm -> glove on wheel!)
-    const buildArm = (side: -1 | 1, pivot: THREE.Group) => {
-      pivot.position.set(side * 0.165, 0.255, 0.05);
+    // === LIVE 2-BONE IK ARTICULATED ARMS (gloved hands stay physically locked onto the steering wheel rim!) ===
+    const unitCylGeo = new THREE.CylinderGeometry(0.036, 0.044, 1.0, 12);
+    const forearmCylGeo = new THREE.CylinderGeometry(0.029, 0.037, 1.0, 12);
+    const buildArmRig = (side: -1 | 1): ArmRig => {
+      const shoulderLocal = new THREE.Vector3(side * 0.175, 0.26, 0.055);
+      const shoulderCap = new THREE.Mesh(new THREE.SphereGeometry(0.048, 12, 10), jacketMat);
+      shoulderCap.position.copy(shoulderLocal);
+      this.driverTorso.add(shoulderCap);
 
-      const shoulderPt = new THREE.Vector3(0, 0, 0);
-      const elbowPt = new THREE.Vector3(side * 0.045, -0.105, -0.185);
-      const handPt = new THREE.Vector3(-side * 0.02, 0.015, -0.44);
+      const upperMesh = new THREE.Mesh(unitCylGeo, jacketMat);
+      upperMesh.castShadow = true;
+      this.driverTorso.add(upperMesh);
 
-      const addLimbSegment = (a: THREE.Vector3, b: THREE.Vector3, rA: number, rB: number, mat: THREE.Material) => {
-        const dir = new THREE.Vector3().subVectors(b, a);
-        const len = dir.length();
-        const cyl = new THREE.Mesh(new THREE.CylinderGeometry(rB, rA, len, 12), mat);
-        cyl.position.copy(a).addScaledVector(dir, 0.5);
-        cyl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
-        cyl.castShadow = true;
-        pivot.add(cyl);
+      const elbowJoint = new THREE.Mesh(new THREE.SphereGeometry(0.039, 12, 10), jacketMat);
+      elbowJoint.castShadow = true;
+      this.driverTorso.add(elbowJoint);
+
+      const forearmMesh = new THREE.Mesh(forearmCylGeo, jacketMat);
+      forearmMesh.castShadow = true;
+      this.driverTorso.add(forearmMesh);
+
+      const wristJoint = new THREE.Mesh(new THREE.SphereGeometry(0.031, 10, 8), gloveMat);
+      this.driverTorso.add(wristJoint);
+
+      // Sculpted racing glove gripping around the leather wheel rim (palm + curled fingers + thumb!)
+      const handGroup = new THREE.Group();
+      const palm = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.072, 0.058), gloveMat);
+      palm.position.set(side * 0.012, 0, 0.008);
+      palm.castShadow = true;
+      handGroup.add(palm);
+
+      const fingers = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.068, 0.036), gloveMat);
+      fingers.position.set(-side * 0.012, 0.006, -0.022);
+      fingers.rotation.y = side * 0.35;
+      fingers.castShadow = true;
+      handGroup.add(fingers);
+
+      const thumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.011, 0.032, 4, 8), gloveMat);
+      thumb.position.set(-side * 0.016, 0.034, 0.004);
+      thumb.rotation.z = side * 0.5;
+      handGroup.add(thumb);
+
+      const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.031, 0.033, 0.038, 10), accentMat);
+      cuff.rotation.x = Math.PI / 2;
+      cuff.position.set(side * 0.01, -0.008, 0.042);
+      handGroup.add(cuff);
+
+      this.driverTorso.add(handGroup);
+
+      return {
+        side,
+        shoulderLocal,
+        upperMesh,
+        elbowJoint,
+        forearmMesh,
+        wristJoint,
+        handGroup,
+        upperLen: 0.325,
+        forearmLen: 0.315,
       };
-
-      // Smooth seamless shoulder, elbow & wrist joint spheres — ZERO gaps or detached bars!
-      addLimbSegment(shoulderPt, elbowPt, 0.046, 0.04, jacketMat);
-      const elbowJoint = new THREE.Mesh(new THREE.SphereGeometry(0.042, 12, 10), jacketMat);
-      elbowJoint.position.copy(elbowPt);
-      pivot.add(elbowJoint);
-      addLimbSegment(elbowPt, handPt, 0.04, 0.032, jacketMat);
-
-      const glove = new THREE.Mesh(new THREE.SphereGeometry(0.036, 12, 10), gloveMat);
-      glove.scale.set(0.95, 0.85, 1.15);
-      glove.position.copy(handPt);
-      pivot.add(glove);
-
-      this.driverTorso.add(pivot);
     };
-    buildArm(-1, this.driverLeftArm);
-    buildArm(1, this.driverRightArm);
+    this.armRigs = [buildArmRig(-1), buildArmRig(1)];
 
     this.bodyGroup.add(this.driverGroup);
+  }
+
+  private updateDriverArmIK(): void {
+    if (!this.steeringWheelNode) return;
+    const swPos = this.steeringWheelNode.position;
+    const swQuat = this.steeringWheelNode.quaternion;
+    this._ikQuatInv.copy(this.driverTorso.quaternion).invert();
+
+    for (const rig of this.armRigs) {
+      const gripLocal = rig.side === -1 ? this.gripLeftLocal : this.gripRightLocal;
+
+      // Exact rim target in driverTorso local space (zero stale matrix lag!)
+      const target = this._ikTmp1
+        .copy(gripLocal)
+        .applyQuaternion(swQuat)
+        .add(swPos);
+      target.y += this.carModelOffsetY;
+      target.sub(this.driverGroup.position).sub(this.driverTorso.position).applyQuaternion(this._ikQuatInv);
+
+      // Compute exact 2-bone IK with natural outward-downward racing elbow bend
+      const toTarget = this._ikTmp2.subVectors(target, rig.shoulderLocal);
+      const rawDist = toTarget.length();
+      const maxReach = rig.upperLen + rig.forearmLen - 0.008;
+      const dist = THREE.MathUtils.clamp(rawDist, 0.14, maxReach);
+      const dir = toTarget.divideScalar(Math.max(rawDist, 1e-4));
+
+      const cosA = THREE.MathUtils.clamp(
+        (rig.upperLen * rig.upperLen + dist * dist - rig.forearmLen * rig.forearmLen) / (2 * rig.upperLen * dist),
+        -1,
+        1
+      );
+      const sinA = Math.sqrt(Math.max(0, 1 - cosA * cosA));
+
+      // Outward/downward elbow pole vector for authentic GT driving posture
+      const pole = this._ikTmp3.set(rig.side * 0.62, -0.78, 0.12).normalize();
+      const proj = pole.dot(dir);
+      const bendDir = pole.addScaledVector(dir, -proj).normalize();
+
+      const elbowPos = this._ikTmp4
+        .copy(rig.shoulderLocal)
+        .addScaledVector(dir, cosA * rig.upperLen)
+        .addScaledVector(bendDir, sinA * rig.upperLen);
+
+      const handPos = this._ikTmp5.copy(rig.shoulderLocal).addScaledVector(dir, dist);
+
+      // Orient & scale upper arm (shoulder -> elbow)
+      const upperVec = this._ikTmp2.subVectors(elbowPos, rig.shoulderLocal);
+      const upperLen = Math.max(0.05, upperVec.length());
+      rig.upperMesh.position.copy(rig.shoulderLocal).addScaledVector(upperVec, 0.5);
+      rig.upperMesh.scale.set(1, upperLen, 1);
+      rig.upperMesh.quaternion.setFromUnitVectors(this._ikUp, upperVec.divideScalar(upperLen));
+
+      // Elbow joint
+      rig.elbowJoint.position.copy(elbowPos);
+
+      // Orient & scale forearm (elbow -> hand on wheel!)
+      const foreVec = this._ikTmp2.subVectors(handPos, elbowPos);
+      const foreLen = Math.max(0.05, foreVec.length());
+      rig.forearmMesh.position.copy(elbowPos).addScaledVector(foreVec, 0.5);
+      rig.forearmMesh.scale.set(1, foreLen, 1);
+      rig.forearmMesh.quaternion.setFromUnitVectors(this._ikUp, foreVec.divideScalar(foreLen));
+
+      // Wrist & sculpted gloved hand locked directly onto the rotating Ferrari leather rim
+      rig.wristJoint.position.copy(handPos);
+      rig.handGroup.position.copy(handPos);
+
+      // Align glove orientation with steering wheel tangent so fingers wrap cleanly around the rim!
+      const wheelZAxis = this._ikTmp3.set(0, 0, 1).applyQuaternion(swQuat).applyQuaternion(this._ikQuatInv).normalize();
+      const wheelXAxis = this._ikTmp2.set(1, 0, 0).applyQuaternion(swQuat).applyQuaternion(this._ikQuatInv).normalize();
+      const wheelYAxis = this._ikTmp4.set(0, 1, 0).applyQuaternion(swQuat).applyQuaternion(this._ikQuatInv).normalize();
+      this._ikBasis.makeBasis(wheelXAxis, wheelZAxis, wheelYAxis);
+      rig.handGroup.quaternion.setFromRotationMatrix(this._ikBasis);
+    }
+  }
+
+  public consumeExhaustPop(): number {
+    const val = this.pendingAudioPop;
+    this.pendingAudioPop = 0;
+    return val;
+  }
+
+  private triggerExhaustPop(intensity: number, isUpshift: boolean, tel: CarTelemetry): void {
+    const s = THREE.MathUtils.clamp(intensity, 0.35, 1.35);
+    this.pendingAudioPop = Math.max(this.pendingAudioPop, s);
+    this.exhaustHeat = Math.min(1.0, this.exhaustHeat + 0.16 * s);
+
+    // Fire staggered combustion bursts across the 3 Ferrari tailpipes (never identical robotic boxes!)
+    for (let i = 0; i < this.exhaustRigs.length; i++) {
+      const rig = this.exhaustRigs[i];
+      const active = i === 1 || Math.random() < 0.78;
+      if (!active) continue;
+      rig.flameMaxLife = (isUpshift ? 0.16 : 0.12) + Math.random() * 0.05;
+      rig.flameLife = rig.flameMaxLife;
+      rig.flameScale = (0.72 + Math.random() * 0.52) * s * (i === 1 ? 1.15 : 0.92);
+    }
+
+    // Subtle dark carbon soot puff on hard high-RPM upshifts
+    if (isUpshift && tel.rpm > 4800) {
+      const carFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(tel.quaternion);
+      for (const rig of this.exhaustRigs) {
+        if (Math.random() > 0.75) continue;
+        const p = this.vaporPool[this.vaporCursor % this.vaporPool.length];
+        this.vaporCursor++;
+        const worldTip = rig.localPos.clone().applyQuaternion(tel.quaternion).add(tel.position);
+        p.sprite.position.copy(worldTip);
+        p.vel.copy(carFwd).multiplyScalar(-5.5 - Math.random() * 3.0).add(new THREE.Vector3((Math.random() - 0.5) * 0.7, 0.4 + Math.random() * 0.4, (Math.random() - 0.5) * 0.7));
+        (p.sprite.material as THREE.SpriteMaterial).color.setHex(0x2c2f34);
+        p.startScale = 0.16;
+        p.endScale = 0.72;
+        p.baseOpacity = 0.34;
+        p.life = 0;
+        p.maxLife = 0.55 + Math.random() * 0.2;
+        p.sprite.scale.setScalar(p.startScale);
+        p.sprite.visible = true;
+      }
+    }
   }
 
   public onModelLoaded(cb: (template: THREE.Object3D) => void): void {
@@ -872,13 +1227,14 @@ export class GTCoupe {
       }
     }
 
-    // Animate real Ferrari flat-bottom steering wheel
+    // Animate real Ferrari flat-bottom steering wheel around its true steering column axis (+Y local)!
     if (this.steeringWheelNode) {
       this.steeringWheelNode.quaternion.copy(this.steeringBaseQuat);
-      this.steeringWheelNode.rotateZ(tel.steerAngle * 3.8);
+      const wheelRot = THREE.MathUtils.clamp(-tel.steerAngle * 2.5, -1.25, 1.25);
+      this.steeringWheelNode.rotateY(wheelRot);
     }
 
-    // Animate photoscanned human driver (head tracks apex/drift, torso leans with G-forces, arms steer!)
+    // Animate photoscanned human driver (head tracks apex/drift, torso leans with G-forces, hands stay LOCKED to wheel via 2-bone IK!)
     if (this.driverGroup.visible) {
       const targetHeadYaw = THREE.MathUtils.clamp(
         tel.steerAngle * 1.35 - THREE.MathUtils.degToRad(tel.driftAngleDeg) * 0.32,
@@ -886,11 +1242,9 @@ export class GTCoupe {
         0.55
       );
       this.driverHead.rotation.y = THREE.MathUtils.lerp(this.driverHead.rotation.y, targetHeadYaw, Math.min(1, dt * 7));
-      this.driverTorso.rotation.z = THREE.MathUtils.lerp(this.driverTorso.rotation.z, THREE.MathUtils.clamp(tel.gLat * 0.08, -0.1, 0.1), Math.min(1, dt * 6));
-      this.driverTorso.rotation.x = THREE.MathUtils.lerp(this.driverTorso.rotation.x, THREE.MathUtils.clamp(tel.gLong * 0.06, -0.07, 0.07), Math.min(1, dt * 6));
-      const armShift = THREE.MathUtils.clamp(tel.steerAngle * 0.18, -0.12, 0.12);
-      this.driverLeftArm.rotation.x = armShift;
-      this.driverRightArm.rotation.x = -armShift;
+      this.driverTorso.rotation.z = THREE.MathUtils.lerp(this.driverTorso.rotation.z, THREE.MathUtils.clamp(tel.gLat * 0.08, -0.09, 0.09), Math.min(1, dt * 6));
+      this.driverTorso.rotation.x = THREE.MathUtils.lerp(this.driverTorso.rotation.x, THREE.MathUtils.clamp(tel.gLong * 0.06, -0.06, 0.06), Math.min(1, dt * 6));
+      this.updateDriverArmIK();
     }
 
     // Animate F1-style steering wheel shift LEDs (`steering_red_lights`)
@@ -918,23 +1272,127 @@ export class GTCoupe {
 
     this.setHeadlights(this.headlightsOn, isNightOrTunnel);
 
-    // Exhaust backfire pop on high-RPM upshift or sharp throttle lift-off!
-    const liftedHigh = this.prevThrottle > 0.65 && tel.throttleApplied < 0.2 && tel.rpm > 4800;
-    const shiftedHigh = tel.lastShiftTime !== this.lastSeenShift && tel.rpm > 5200 && this.lastSeenShift >= 0;
-    if (liftedHigh || shiftedHigh) this.backfireTimer = 0.11;
+    // === REAL-WORLD FERRARI 458 TRIPLE-CENTER EXHAUST SIMULATION ===
+    const carFwdForExhaust = new THREE.Vector3(0, 0, -1).applyQuaternion(tel.quaternion);
+
+    // 1. Gradual thermal glow inside the 3 inconel tailpipe barrels under sustained high-RPM load
+    const heatTarget = (tel.rpm / 8200) * (0.35 + tel.throttleApplied * 0.65);
+    if (heatTarget > this.exhaustHeat) this.exhaustHeat = Math.min(1, this.exhaustHeat + dt * 0.12 * heatTarget);
+    else this.exhaustHeat = Math.max(0, this.exhaustHeat - dt * 0.08);
+    const glowIntensity = Math.pow(Math.max(0, this.exhaustHeat - 0.35) / 0.65, 1.5) * 1.45;
+
+    // 2. Trigger events: high-RPM upshift bang, lift-off overrun crackles, and rev-limiter spit!
+    const liftedHigh = this.prevThrottle > 0.56 && tel.throttleApplied < 0.22 && tel.rpm > 3900;
+    const shiftedHigh = tel.lastShiftTime !== this.lastSeenShift && tel.rpm > 4500 && this.lastSeenShift >= 0;
+
+    if (shiftedHigh) {
+      this.triggerExhaustPop(0.95 + Math.min(0.4, (tel.rpm - 4500) / 5000), true, tel);
+    }
+    if (liftedHigh) {
+      this.triggerExhaustPop(0.85, false, tel);
+      // Queue 2-4 organic staggered overrun crackles as engine decelerates!
+      const extraPops = tel.rpm > 6000 ? 4 : tel.rpm > 5000 ? 3 : 2;
+      let acc = 0;
+      for (let i = 0; i < extraPops; i++) {
+        acc += 0.09 + Math.random() * 0.14;
+        this.exhaustPopTimers.push(acc);
+      }
+    }
+    if (tel.revLimiter) {
+      this.revLimiterPopCooldown -= dt;
+      if (this.revLimiterPopCooldown <= 0) {
+        this.revLimiterPopCooldown = 0.085 + Math.random() * 0.04;
+        this.triggerExhaustPop(0.75 + Math.random() * 0.3, false, tel);
+      }
+    } else {
+      this.revLimiterPopCooldown = 0;
+    }
+
+    // Drain staggered lift-off overrun crackle queue
+    for (let i = this.exhaustPopTimers.length - 1; i >= 0; i--) {
+      this.exhaustPopTimers[i] -= dt;
+      if (this.exhaustPopTimers[i] <= 0) {
+        this.exhaustPopTimers.splice(i, 1);
+        if (tel.throttleApplied < 0.3 && tel.rpm > 2800) {
+          this.triggerExhaustPop(0.48 + Math.random() * 0.42, false, tel);
+        }
+      }
+    }
+
     this.lastSeenShift = tel.lastShiftTime;
     this.prevThrottle = tel.throttleApplied;
 
-    if (this.backfireTimer > 0) {
-      this.backfireTimer -= dt;
-      const f = Math.max(0, this.backfireTimer / 0.11);
-      for (const fs of this.backfireSprites) {
-        fs.visible = true;
-        fs.material.opacity = f * 0.85;
-        fs.scale.setScalar(0.24 + (1 - f) * 0.22);
+    // 3. Update multi-stage blue-white / amber-orange combustion flame cones & rear diffuser light
+    let maxFlameEnergy = 0;
+    for (const rig of this.exhaustRigs) {
+      rig.heatRingMat.emissiveIntensity = glowIntensity * 0.72 + (rig.flameLife > 0 ? 1.85 : 0);
+      rig.outerMat.uniforms.uTime.value = this.animTime;
+      rig.innerMat.uniforms.uTime.value = this.animTime;
+
+      if (rig.flameLife > 0) {
+        rig.flameLife = Math.max(0, rig.flameLife - dt);
+        const f = rig.flameLife / Math.max(0.01, rig.flameMaxLife);
+        const flicker = 0.8 + 0.25 * Math.sin(this.animTime * 90.0 + rig.localPos.x * 40.0);
+        const energy = Math.pow(f, 0.7) * flicker;
+        maxFlameEnergy = Math.max(maxFlameEnergy, energy);
+
+        rig.outerFlame.visible = true;
+        rig.innerFlame.visible = true;
+        rig.outerMat.uniforms.uIntensity.value = energy * 0.98;
+        rig.innerMat.uniforms.uIntensity.value = energy * 1.15;
+        const sLen = rig.flameScale * (0.65 + f * 0.65);
+        const sWid = rig.flameScale * (0.8 + (1 - f) * 0.35);
+        rig.outerFlame.scale.set(sWid, sWid, sLen);
+        rig.innerFlame.scale.set(sWid * 0.95, sWid * 0.95, sLen * 0.92);
+      } else {
+        rig.outerFlame.visible = false;
+        rig.innerFlame.visible = false;
       }
-    } else {
-      for (const fs of this.backfireSprites) fs.visible = false;
+    }
+    this.exhaustLight.intensity = maxFlameEnergy * (isNightOrTunnel ? 18.0 : 9.0);
+
+    // 4. Continuous real-world exhaust vapor / condensation plume pulsing from all 3 tips
+    this.vaporTimer += dt;
+    const coldWetFactor = tel.wetness > 0.4 || isNightOrTunnel ? 1.0 : 0.55;
+    const emitInterval = THREE.MathUtils.lerp(0.068, 0.026, THREE.MathUtils.clamp((tel.rpm - 900) / 6800, 0, 1));
+    if (this.vaporTimer >= emitInterval) {
+      this.vaporTimer = 0;
+      const tip = this.exhaustRigs[Math.floor(Math.random() * this.exhaustRigs.length)];
+      const vp = this.vaporPool[this.vaporCursor % this.vaporPool.length];
+      this.vaporCursor++;
+      const worldTip = tip.localPos.clone().applyQuaternion(tel.quaternion).add(tel.position);
+      const speedMs = tel.speedKmh / 3.6;
+      const jetSpeed = 1.9 + (tel.rpm / 8000) * 6.0 + tel.throttleApplied * 3.5;
+      vp.sprite.position.copy(worldTip);
+      vp.vel
+        .copy(carFwdForExhaust)
+        .multiplyScalar(-jetSpeed + speedMs * 0.14)
+        .add(new THREE.Vector3((Math.random() - 0.5) * 0.26, 0.48 + Math.random() * 0.32, (Math.random() - 0.5) * 0.26));
+      (vp.sprite.material as THREE.SpriteMaterial).color.setHex(0xe8eff5);
+      vp.startScale = 0.15 + tel.throttleApplied * 0.07;
+      vp.endScale = 0.62 + (1 - Math.min(1, tel.speedKmh / 150)) * 0.36;
+      vp.baseOpacity = (0.24 + tel.throttleApplied * 0.12) * coldWetFactor * (isNightOrTunnel ? 1.15 : 0.9);
+      vp.life = 0;
+      vp.maxLife = THREE.MathUtils.lerp(1.05, 0.46, Math.min(1, tel.speedKmh / 160));
+      vp.sprite.scale.setScalar(vp.startScale);
+      vp.sprite.visible = true;
+    }
+
+    for (const vp of this.vaporPool) {
+      if (!vp.sprite.visible) continue;
+      vp.life += dt;
+      if (vp.life >= vp.maxLife) {
+        vp.sprite.visible = false;
+        continue;
+      }
+      const f = vp.life / vp.maxLife;
+      // Air drag slows exhaust puffs and thermal buoyancy lifts them slightly
+      vp.vel.multiplyScalar(1 - Math.min(0.6, dt * 2.4));
+      vp.vel.y += dt * 0.6;
+      vp.sprite.position.addScaledVector(vp.vel, dt);
+      vp.sprite.scale.setScalar(THREE.MathUtils.lerp(vp.startScale, vp.endScale, f));
+      const fadeIn = Math.min(1, f * 5.0);
+      (vp.sprite.material as THREE.SpriteMaterial).opacity = fadeIn * (1 - f) * vp.baseOpacity;
     }
 
     // Update live Ferrari 458 cockpit gauges when inside cockpit view
